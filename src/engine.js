@@ -10,7 +10,7 @@
 //   { type: 'lockout', ts, user, host? }                       (Windows event 4740: the OS locked an account)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.5.0';
+export const VERSION = '1.6.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -127,6 +127,9 @@ const SCANNER_UA = /\b(sqlmap|nikto|nmap|masscan|nuclei|zgrab|gobuster|dirbuster
 // Login endpoints, matched on the whole last path segment so /blog/how-to-login-safely is not one.
 // /oauth/token is left out on purpose: service clients refresh tokens there all day.
 const LOGIN_PATH = /(^|\/)(wp-login\.php|xmlrpc\.php|login|log-in|logon|signin|sign-in|sign_in|auth|authenticate|session|sessions|j_security_check|login\.(php|aspx?|jsp|html?|do|action)|administrator\/index\.php)\/?$/i;
+// Admin pages are in SENSITIVE_PATH too, but an admin may open them on purpose. A 200 for one of these
+// is still a critical alert, it just does not block the address, so the admin is not locked out of their own server.
+const ADMIN_PAGE = /(^|\/)(server-status|phpinfo\.php|phpmyadmin\/?)$/i;
 const SENSITIVE_PATH = /(^|\/)(\.env(\.\w+)?|\.git\/(config|HEAD)|\.svn\/|\.aws\/credentials|\.ssh\/|id_rsa|wp-config\.php(\.bak|~|\.old)?|config\.php\.bak|database\.sql|dump\.sql|backup\.(zip|tar\.gz|sql)|\.htpasswd|server-status|phpinfo\.php|phpmyadmin\/?|actuator\/(env|heapdump)|web\.config)$/i;
 
 function decodeSafe(s) {
@@ -267,6 +270,8 @@ export function createDetector(options = {}) {
       // per file, so a later 404 from the same address can never overwrite it.
       if (status >= 200 && status < 300) {
         emit(raise('web-secret-exposed', `${ip}|${bare}`, now, { ip, status, path: bare, count: 1, detail: `${bare} was served to ${ip} (status ${status}). Treat its contents as leaked.`, evidence: shown }));
+        // Blocking will not take the file back, but it stops this address coming back for more.
+        if (!ADMIN_PAGE.test(bare)) block(ip, now, 'web-secret-exposed', out.actions);
       }
       const probe = raise('web-sensitive-probe', ip, now, { ip, count: s.requests, detail: `${ip} probed for secret or admin files, latest ${bare} (status ${status})`, evidence: shown });
       probe.alert.paths = [...new Set([...(probe.alert.paths || []), bare])].slice(-12);

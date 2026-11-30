@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0 (2026-11-30)
+
+### Added
+* **Firewall commands** on the dashboard, next to **Incident report**. Pick nftables, ufw, fail2ban or iptables and it downloads the current blocks as a `.txt` file to review. It uses the same `src/firewall.js` as `replay --firewall`, works in the browser demo, and still never runs anything.
+* A test that fails if the Pages workflow forgets to copy a module the dashboard imports.
+
+### Fixed
+* An address that was served a secret file (`.env`, `.git/config`, a database dump) is now blocked. Before, the critical **Secret or admin file was served** alert blocked nobody. Admin pages (`phpmyadmin`, `server-status`, `phpinfo.php`) still raise the alert but do not block, so an admin opening their own panel is not locked out.
+* 3 tests (63 in total).
+
 ## 1.5.0 (2026-11-30)
 
 ### Added

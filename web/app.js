@@ -4,6 +4,7 @@
 
 import { SEVERITY_RANK } from './src/engine.js';
 import { toMarkdown, describeEvent } from './src/report.js';
+import { toFirewall } from './src/firewall.js';
 
 const $ = (s) => document.querySelector(s);
 const SCENARIO_LABELS = {
@@ -207,15 +208,26 @@ function wire() {
     if (lab) lab.setAutoBlock(e.target.checked);
     else await post('/api/config', { autoBlock: e.target.checked });
   });
-  $('#report').addEventListener('click', async () => {
-    const snap = lab ? lab.snapshot() : await (await fetch('/api/state')).json();
-    const md = toMarkdown(snap, { source: lab ? 'Tripline browser demo' : `Tripline lab on ${location.host}` });
-    const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }));
-    const a = el('a', { href: url, download: `tripline-incident-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.md` });
+  const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const save = (text, type, name) => {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    const a = el('a', { href: url, download: name });
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const currentSnapshot = async () => (lab ? lab.snapshot() : (await fetch('/api/state')).json());
+  const sourceName = () => (lab ? 'Tripline browser demo' : `Tripline lab on ${location.host}`);
+  $('#report').addEventListener('click', async () => {
+    save(toMarkdown(await currentSnapshot(), { source: sourceName() }), 'text/markdown', `tripline-incident-${stamp()}.md`);
+  });
+  // Plain text, not .sh, so nobody runs it by double-clicking. The commands are for a person to review.
+  // In the live lab every attacker is on 127.0.0.x, so the file explains why those are skipped.
+  $('#firewall').addEventListener('click', async () => {
+    const format = $('#fw-format').value;
+    const snap = await currentSnapshot();
+    save(toFirewall(snap.blocked || [], format, { source: sourceName() }), 'text/plain', `tripline-block-${format}-${stamp()}.txt`);
   });
   $('#reset').addEventListener('click', async () => {
     $('#login-result').textContent = '';
