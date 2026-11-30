@@ -7,6 +7,14 @@
 //   4624  An account was successfully logged on -> { type: 'auth', ok: true }
 //   4740  A user account was locked out    -> { type: 'lockout' }
 //
+// Domain controllers log the password check itself, not the logon, so three more IDs are read there:
+//   4768  Kerberos TGT requested       Status 0x0 -> success, 0x6 (no such account) or 0x12 (account disabled or locked) -> failure
+//   4771  Kerberos pre-auth failed     Status 0x18 (wrong password) or 0x12 -> failure
+//   4776  NTLM credential validation   Status 0x0 -> success, 0xC000006A, 0xC0000064, 0xC0000234, 0xC0000072 -> failure
+// Other status codes (clock skew 0x25, expired password 0x17, and so on) are a broken client, not a guess, so they are skipped.
+// 4776 carries no address, only the computer name the client sent. That name becomes the source, prefixed
+// with "host:" so it can never be mistaken for an address (firewall export skips it).
+//
 // Two export formats are read:
 //   XML:  Get-WinEvent ... | ForEach-Object { $_.ToXml() }, wevtutil qe Security /f:xml,
 //         or Event Viewer "Save All Events As..." XML. Fields are named (<Data Name='IpAddress'>).
@@ -14,14 +22,25 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [4624, 4625, 4740];
+export const WINDOWS_EVENT_IDS = [4624, 4625, 4740, 4768, 4771, 4776];
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
   4625: { TargetUserName: 5, TargetDomainName: 6, SubStatus: 9, LogonType: 10, WorkstationName: 13, IpAddress: 19 },
   4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, WorkstationName: 11, IpAddress: 18 },
   4740: { TargetUserName: 0, TargetDomainName: 1 },
+  4768: { TargetUserName: 0, TargetDomainName: 1, Status: 6, IpAddress: 9 },
+  4771: { TargetUserName: 0, Status: 4, IpAddress: 6 },
+  4776: { TargetUserName: 1, Workstation: 2, Status: 3 },
 };
+
+// Kerberos result codes (RFC 4120) and NTLM NTSTATUS codes that mean "someone tried a password or a name".
+const KDC_OK = 0x0;
+const KDC_UNKNOWN_PRINCIPAL = 0x6;
+const KDC_REVOKED = 0x12; // disabled, locked out or outside logon hours
+const KDC_PREAUTH_FAILED = 0x18; // wrong password
+const NTLM_OK = 0x0;
+const NTLM_FAIL = new Map([[0xc000006a, true], [0xc0000064, false], [0xc0000234, true], [0xc0000072, true]]); // status -> account exists
 
 const NO_SUCH_USER = 0xc0000064;
 // Logon types that are the machine talking to itself: 0 system, 4 batch (scheduled task), 5 service.
@@ -67,6 +86,8 @@ export function fromWindowsFields(id, ts, f) {
     return { type: 'lockout', ts, user: clean, host: String(f.TargetDomainName ?? '').trim().slice(0, 64), source: 'windows' };
   }
 
+  if (id === 4768 || id === 4771 || id === 4776) return fromDomainController(id, ts, clean, f);
+
   const logonType = toNumber(f.LogonType);
   const ip = cleanIp(f.IpAddress) || 'local';
   if (id === 4625) {
@@ -77,6 +98,25 @@ export function fromWindowsFields(id, ts, f) {
   if (!clean || clean.endsWith('$') || clean === 'anonymous logon') return null;
   if (SERVICE_SIDS.has(String(f.TargetUserSid ?? '').trim()) || VIRTUAL_DOMAINS.test(String(f.TargetDomainName ?? '').trim())) return null;
   return { type: 'auth', ts, ip, user: clean, ok: true, knownUser: true, logonType, source: 'windows' };
+}
+
+function fromDomainController(id, ts, user, f) {
+  // Computer accounts (WS01$) fail pre-auth whenever their password drifts out of sync. That is not an attack.
+  if (!user || user.endsWith('$') || user === 'krbtgt') return null;
+  const status = toNumber(f.Status);
+  if (id === 4776) {
+    const name = String(f.Workstation ?? '').trim().replace(/^\\+/, '').toUpperCase().slice(0, 64);
+    const ip = name && name !== '-' ? `host:${name}` : 'host:unknown';
+    if (status === NTLM_OK) return { type: 'auth', ts, ip, user, ok: true, knownUser: true, protocol: 'ntlm', source: 'windows' };
+    if (!NTLM_FAIL.has(status)) return null;
+    return { type: 'auth', ts, ip, user, ok: false, knownUser: NTLM_FAIL.get(status), protocol: 'ntlm', source: 'windows' };
+  }
+  const ip = cleanIp(f.IpAddress) || 'local';
+  const base = { type: 'auth', ts, ip, user, protocol: 'kerberos', source: 'windows' };
+  if (id === 4768 && status === KDC_OK) return { ...base, ok: true, knownUser: true };
+  if (id === 4768 && status === KDC_UNKNOWN_PRINCIPAL) return { ...base, ok: false, knownUser: false };
+  if (status === KDC_REVOKED || (id === 4771 && status === KDC_PREAUTH_FAILED)) return { ...base, ok: false, knownUser: true };
+  return null;
 }
 
 // One <Event>...</Event> element as XML text.

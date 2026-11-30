@@ -102,7 +102,7 @@ export function toMarkdown(snapshot, meta = {}) {
 // Returns the text and a kind: ok, fail, blk (turned away or locked), conn (decoy) or http.
 // The dashboard puts the text in with textContent, so attacker text is never parsed as HTML.
 export function describeEvent(e) {
-  const tag = e.source === 'ssh' || e.source === 'windows' ? `${e.source} ` : '';
+  const tag = e.source === 'ssh' || e.source === 'windows' ? `${e.source}${e.protocol ? ` ${e.protocol}` : ''} ` : '';
   if (e.type === 'conn') return { kind: 'conn', text: `${e.ip} touched decoy ${e.service || ''} port ${e.port}` };
   if (e.type === 'lockout') return { kind: 'blk', text: `Windows locked account ${e.user || '?'}${e.host ? ` (caller ${e.host})` : ''}` };
   if (e.type === 'http') {
