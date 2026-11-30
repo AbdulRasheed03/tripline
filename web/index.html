@@ -54,6 +54,15 @@
           <div class="switches">
             <label class="switch"><input type="checkbox" id="autoblock" checked> Auto-block attackers</label>
             <button class="btn small" type="button" id="report">Incident report (.md)</button>
+            <span class="fw">
+              <select id="fw-format" class="select" aria-label="Firewall format">
+                <option value="nftables">nftables</option>
+                <option value="ufw">ufw</option>
+                <option value="fail2ban">fail2ban</option>
+                <option value="iptables">iptables</option>
+              </select>
+              <button class="btn small" type="button" id="firewall" title="Download the current blocks as commands to review. Nothing is run.">Firewall commands (.txt)</button>
+            </span>
             <button class="btn small" type="button" id="reset">Reset lab</button>
           </div>
         </section>

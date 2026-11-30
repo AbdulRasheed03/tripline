@@ -174,3 +174,8 @@ body.flash .masthead { animation: flash 900ms ease-out; }
   .chart { grid-template-columns: repeat(60, minmax(0, 1fr)); gap: 1px; }
   .a-time { margin-left: 0; width: 100%; }
 }
+
+/* Firewall export: format picker and button read as one control */
+.fw { display: inline-flex; align-items: stretch; }
+.fw .btn { border-left: 0; }
+.select { font: 600 12px/1 var(--sans); color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 0; padding: 0 8px; cursor: pointer; }

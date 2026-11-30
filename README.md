@@ -32,7 +32,7 @@ From web server access logs (nginx, Apache):
 | Web login brute force | 10 POSTs to a login page (`wp-login.php`, `xmlrpc.php`, `/login`, `/signin`, `/users/sign_in`, `Login.aspx` and similar) from one address within 60 s, whatever the status. A lone redirect among the failures is called out as a possible successful login | T1110 | Block the address |
 | Injection or traversal in a URL | SQL, script, command or path traversal syntax, after URL decoding (twice, to catch double encoding) | T1190 | Block the address |
 | Probe for secrets | Requests for `.env`, `.git/config`, database dumps, `phpinfo.php`, `server-status` and similar | T1083 | Alert |
-| Secret file served | Any of those answered with 2xx | T1552.001 | **Critical.** Its own alert per file, so later probes can never bury it |
+| Secret file served | Any of those answered with 2xx | T1552.001 | **Critical.** Block the address. Its own alert per file, so later probes can never bury it. Admin pages (`phpmyadmin`, `server-status`, `phpinfo.php`) still alert but do not block, so an admin is not locked out of their own server |
 
 From the Windows Security log (event IDs 4625, 4624 and 4740), every login rule above works on RDP, SMB and console logons. On a domain controller, Kerberos (4768, 4771) and NTLM (4776) password checks feed the same rules, so a Kerberos password spray or an NTLM brute force is caught too. Plus:
 
@@ -149,6 +149,8 @@ nft add element inet tripline blocked4 '{ 203.0.113.45 }'   # brute-force
 ...
 ```
 
+The dashboard has the same export: pick a format next to **Firewall commands** and it downloads the current blocks as a `.txt` file (plain text on purpose, so nobody runs it by double-clicking). In the browser demo you get real commands for the simulated attackers. In the live lab every attacker is on `127.0.0.x`, so the file lists them as skipped, because blocking loopback would cut the machine off from itself.
+
 * The list is every address the engine decided to block, one line each, with the rule as a comment. The real admin in the sample is not on it.
 * `nftables` puts everything in its own `tripline` table, so `nft delete table inet tripline` undoes it all. `ufw` uses `prepend` so the deny sits above any allow rule. `fail2ban` bans through an existing jail (`--jail sshd` by default). `iptables` writes `ip6tables` lines for IPv6.
 * Log text is written by attackers, so an address must pass a strict IPv4 or IPv6 check before it can appear in a command. A line such as `203.0.113.7; rm -rf /` is skipped and shown as a comment. Loopback and `0.0.0.0` / `::` are skipped too, so the commands can never lock the machine out of itself. IPv4-mapped IPv6 folds into the plain address.
@@ -228,7 +230,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 npm test
 ```
 
-60 tests cover each rule at and just below its threshold, firewall export (every format, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
+63 tests cover each rule at and just below its threshold, firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
 
 ## Project layout
 
