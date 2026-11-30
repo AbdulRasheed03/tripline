@@ -69,7 +69,12 @@ export function blockList(entries) {
   for (const e of entries || []) {
     const raw = e?.ip;
     const version = ipVersion(raw);
-    if (!version) { skipped.push({ value: String(raw ?? ''), why: 'not an IP address' }); continue; }
+    if (!version) {
+      // NTLM (event 4776) only names the computer. Say so, so nobody goes looking for a missing address.
+      const why = String(raw ?? '').startsWith('host:') ? 'a computer name from an NTLM log, not an IP address. Find its address in DHCP or DNS' : 'not an IP address';
+      skipped.push({ value: String(raw ?? ''), why });
+      continue;
+    }
     const ip = normalise(raw);
     const v = ipVersion(ip);
     if (isSelf(ip, v)) { skipped.push({ value: ip, why: 'loopback or unspecified' }); continue; }

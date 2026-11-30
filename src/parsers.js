@@ -1,7 +1,7 @@
 // Turns log lines into Tripline events.
 // Supported: OpenSSH lines from /var/log/auth.log or /var/log/secure (classic syslog or ISO timestamps),
 // nginx and Apache access logs (combined or common format),
-// Windows Security events 4624, 4625 and 4740 exported as XML or JSON (see windows.js),
+// Windows Security events 4624, 4625, 4740, 4768, 4771 and 4776 exported as XML or JSON (see windows.js),
 // and Tripline's own JSON lines ({"type":"auth",...}) for piping from other tools.
 
 import { parseWindowsDocument, parseWindowsXmlEvent, parseWindowsJsonEvent } from './windows.js';

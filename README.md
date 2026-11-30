@@ -34,7 +34,7 @@ From web server access logs (nginx, Apache):
 | Probe for secrets | Requests for `.env`, `.git/config`, database dumps, `phpinfo.php`, `server-status` and similar | T1083 | Alert |
 | Secret file served | Any of those answered with 2xx | T1552.001 | **Critical.** Its own alert per file, so later probes can never bury it |
 
-From the Windows Security log (event IDs 4625, 4624 and 4740), every login rule above works on RDP, SMB and console logons, plus:
+From the Windows Security log (event IDs 4625, 4624 and 4740), every login rule above works on RDP, SMB and console logons. On a domain controller, Kerberos (4768, 4771) and NTLM (4776) password checks feed the same rules, so a Kerberos password spray or an NTLM brute force is caught too. Plus:
 
 | Attack | Rule | MITRE ATT&CK | Response |
 |:--|:--|:--|:--|
@@ -160,10 +160,10 @@ Export the Security log from an elevated PowerShell, then replay it. Two formats
 
 ```powershell
 # XML, one event per line (also works with tripline watch)
-Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625,4740} -MaxEvents 20000 | ForEach-Object { $_.ToXml() } | Out-File -Encoding utf8 security.xml
+Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625,4740,4768,4771,4776} -MaxEvents 20000 | ForEach-Object { $_.ToXml() } | Out-File -Encoding utf8 security.xml
 
 # JSON (Select-Object matters: without it every field becomes a type name, and Tripline tells you so)
-Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625,4740} -MaxEvents 20000 | Select-Object TimeCreated, Id, Properties | ConvertTo-Json -Depth 4 | Out-File security.json
+Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625,4740,4768,4771,4776} -MaxEvents 20000 | Select-Object TimeCreated, Id, Properties | ConvertTo-Json -Depth 4 | Out-File security.json
 
 node cli/tripline.mjs replay security.xml
 ```
@@ -175,9 +175,14 @@ How the events are read:
 * **4625** (failed logon) becomes a failed login from `IpAddress`. SubStatus `0xC0000064` marks an account that does not exist, like "invalid user" in SSH.
 * **4624** (successful logon) becomes a success, so a brute force that ends in a logon raises the critical **Successful login after many failures** alert. Logons Windows makes for itself are dropped first: service, batch and system logon types, `SYSTEM` and the service accounts, machine accounts ending in `$`, `ANONYMOUS LOGON`, and the `DWM-` and `UMFD-` virtual accounts. Without this, a quiet server logs thousands of "successes" an hour.
 * **4740** (account locked out) raises **Windows locked an account**. On a domain this event is written on the domain controller, and it names the caller computer instead of an address.
+* **4771** (Kerberos pre-authentication failed) with status `0x18` is a wrong password. **4768** (Kerberos ticket requested) with status `0x6` is a name that does not exist, which is how tools enumerate accounts, and status `0x0` is a success. Status `0x12` (account disabled or locked) counts as a failure in both, because an attacker who keeps going after a lockout is still guessing.
+* **4776** (NTLM credential validation) with `0xC000006A` (wrong password), `0xC0000064` (no such account), `0xC0000234` (locked) or `0xC0000072` (disabled) is a failure, and `0x0` is a success. This event has no address, only the computer name the client sent, so the source shows as `host:KALI`. Firewall export skips it, because a name is not an address.
+* Other Kerberos and NTLM codes are a broken client, not a guess, and are skipped: clock skew (`0x25`), an expired password (`0x17`, `0xC0000071`) and the like. So are computer accounts ending in `$`, whose pre-authentication fails whenever their machine password drifts out of sync.
 * Account names are compared without case, because `Administrator` and `ADMINISTRATOR` are the same account to Windows. `::ffff:203.0.113.5` and `203.0.113.5` count as one source. A console logon has no address and shows as `local`.
 
 The included [samples/security.xml](samples/security.xml) has an RDP brute force on Administrator that ends in a lockout, an SMB password spray, a `backup` account that is guessed and then logs in, a user with one RDP typo, and the usual background noise from Windows itself. Tripline flags the three attackers and nothing else.
+
+[samples/dc-security.xml](samples/dc-security.xml) is a domain controller: a Kerberos password spray from 203.0.113.45 that guesses `farid` correctly, Kerberos account enumeration from 198.51.100.23, and an NTLM brute force on `svc-backup` from a computer called KALI. The noise is a user with one typo, a laptop with a wrong clock and a workstation whose machine password drifted. Again, only the three attackers are flagged.
 
 ## How it works
 
@@ -214,6 +219,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 * **Thresholds are guesses.** 8 failures per minute suits a small portal. Tune them in [src/engine.js](src/engine.js) (`DEFAULTS`) for your traffic.
 * **State is in memory.** Restarting the server forgets blocks and history. A production version would persist state and share it across servers.
 * **No geolocation or reputation.** Impossible-travel and known-bad-IP checks need online services, which this lab avoids.
+* **NTLM names a computer, not an address.** The workstation name in event 4776 is whatever the client chose to send, so an attacker can change it or leave it empty. Use it as a lead, and find the real address in DHCP, DNS or the 4624 on the target server.
 * **Blocking is application level.** Tripline refuses logins; it does not change the firewall. `replay --firewall` prints `nftables`, `ufw`, `fail2ban` or `iptables` commands, but a person has to run them, on purpose.
 
 ## Tests
@@ -222,14 +228,14 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 npm test
 ```
 
-56 tests cover each rule at and just below its threshold, firewall export (every format, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks), the SSH, web and Windows log formats (XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
+60 tests cover each rule at and just below its threshold, firewall export (every format, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
 
 ## Project layout
 
 ```
 src/engine.js      Detection rules, alerting, block and lock decisions (pure, no I/O)
 src/parsers.js     OpenSSH auth.log, nginx / Apache access log and JSON line parsing
-src/windows.js     Windows Security events 4624, 4625 and 4740 (XML or Get-WinEvent JSON)
+src/windows.js     Windows Security events 4624, 4625, 4740, 4768, 4771 and 4776 (XML or Get-WinEvent JSON)
 src/report.js      Markdown incident report (pure, shared by CLI and dashboard)
 src/firewall.js    Block list to nftables / ufw / fail2ban / iptables commands (pure, prints only)
 src/labdata.js     Demo accounts and attack wordlists
@@ -241,11 +247,12 @@ tests/             node --test suites
 samples/auth.log   Example SSH log with four attackers
 samples/access.log Example nginx log with five web attackers and normal visitors
 samples/security.xml Example Windows Security log with three attackers and Windows noise
+samples/dc-security.xml Example domain controller log with Kerberos and NTLM attackers
 ```
 
 ## Roadmap
 
-* Windows Kerberos and NTLM events (4771, 4776) for domain controllers
+* Kerberoasting (4769 with RC4 tickets) and AS-REP roasting (4768 without pre-authentication)
 * Persist alerts to a file and replay them into the dashboard
 
 ## Licence

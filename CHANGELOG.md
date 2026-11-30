@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0 (2026-11-30)
+
+### Added
+* Domain controller support. Kerberos events 4768 (ticket requested) and 4771 (pre-authentication failed), and NTLM event 4776 (credential validation), now feed every login rule. A Kerberos password spray, Kerberos account enumeration and an NTLM brute force are caught the same way as SSH and RDP, and a spray that ends in a ticket raises **Successful login after many failures**.
+* Status codes decide what counts: `0x18` (wrong password), `0x6` (no such account) and `0x12` (disabled or locked) for Kerberos, `0xC000006A`, `0xC0000064`, `0xC0000234` and `0xC0000072` for NTLM. Clock skew, expired passwords, computer accounts ending in `$` and `krbtgt` are skipped, because they are broken clients and not guesses.
+* 4776 has no address, so its source is the computer name the client sent, shown as `host:NAME`. Firewall export skips it with a comment that says it is a computer name, and the live feed labels these logins `windows kerberos` or `windows ntlm`.
+* `samples/dc-security.xml` with three domain attackers and realistic noise. CI replays it.
+* 4 tests (60 in total), including a hostile computer name that tries to reach a firewall command or break the report, and false-positive guards for a drifting machine password, a bad clock and a user with one typo.
+
 ## 1.4.0 (2026-11-27)
 
 ### Added
