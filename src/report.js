@@ -39,6 +39,7 @@ export function toMarkdown(snapshot, meta = {}) {
   if (s.http) L.push(`| Web requests | ${s.http} |`);
   if (s.conns) L.push(`| Decoy connections | ${s.conns} |`);
   if (s.lockouts) L.push(`| Windows account lockouts | ${s.lockouts} |`);
+  if (s.tickets) L.push(`| Crackable Kerberos tickets issued | ${s.tickets} |`);
   L.push(`| Sources involved | ${new Set(alerts.map((a) => a.ip).filter(Boolean)).size} |`);
   L.push('');
 
@@ -99,12 +100,19 @@ export function toMarkdown(snapshot, meta = {}) {
 }
 
 // One line for the dashboard's live feed. Pure, so it is tested without a browser.
-// Returns the text and a kind: ok, fail, blk (turned away or locked), conn (decoy) or http.
+// Returns the text and a kind: ok, fail, blk (turned away or locked), conn (decoy), http or ticket (Kerberos).
 // The dashboard puts the text in with textContent, so attacker text is never parsed as HTML.
 export function describeEvent(e) {
   const tag = e.source === 'ssh' || e.source === 'windows' ? `${e.source}${e.protocol ? ` ${e.protocol}` : ''} ` : '';
   if (e.type === 'conn') return { kind: 'conn', text: `${e.ip} touched decoy ${e.service || ''} port ${e.port}` };
   if (e.type === 'lockout') return { kind: 'blk', text: `Windows locked account ${e.user || '?'}${e.host ? ` (caller ${e.host})` : ''}` };
+  if (e.type === 'ticket') {
+    const enc = e.encryption || '?';
+    const ip = e.ip || '?';
+    return e.kind === 'as'
+      ? { kind: 'ticket', text: `${tag}${ip} got a ticket for ${e.user || '?'} without pre-authentication (${enc})` }
+      : { kind: 'ticket', text: `${tag}${ip} ${e.user || '?'} got an ${enc} ticket for ${e.service || '?'}` };
+  }
   if (e.type === 'http') {
     const path = String(e.path || '/');
     return { kind: 'http', text: `${e.ip} ${e.method || 'GET'} ${path.length > 80 ? path.slice(0, 80) + '...' : path} -> ${e.status ?? '?'}` };

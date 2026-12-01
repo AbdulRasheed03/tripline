@@ -8,9 +8,10 @@
 //   { type: 'conn', ts, ip, port, service? }
 //   { type: 'http', ts, ip, method, path, status, ua? }        (web server access logs)
 //   { type: 'lockout', ts, user, host? }                       (Windows event 4740: the OS locked an account)
+//   { type: 'ticket', ts, ip, kind: 'tgs'|'as', user, service?, encryption }  (Kerberos 4769 RC4/DES, 4768 without pre-auth)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.6.0';
+export const VERSION = '1.7.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -21,6 +22,8 @@ export const DEFAULTS = {
   scan: { ports: 4, windowMs: 60_000 },                    // one IP touching several decoy ports
   web: { notFound: 20, windowMs: 60_000 },                 // one IP collecting 404s: guessing paths
   webLogin: { posts: 10, windowMs: 60_000 },               // one IP posting to a login page again and again
+  kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
+  asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
   autoBlock: true,
   blockMs: 300_000,
   lockMs: 300_000,
@@ -98,6 +101,16 @@ export const RULES = {
     explain: 'Windows locked the account after too many wrong passwords (event 4740). One lockout can be a user who forgot a changed password. Several, or one right after a burst of failures, is someone guessing.',
     respond: 'Check the caller computer and the failed logons (4625) just before it. Unlock only after you know who was guessing, or the attacker gets a fresh set of tries.',
   },
+  'kerberoasting': {
+    title: 'Kerberoasting: weak service tickets requested', severity: 'high', mitre: 'T1558.003', tactic: 'Credential Access',
+    explain: 'One address asked the domain controller for RC4 or DES service tickets to several service accounts in a short time. Any domain user can do this, and each ticket can be cracked offline to recover that service account\'s password. Modern clients ask for AES.',
+    respond: 'Block the address and treat the requesting account as compromised. Give every listed service account a long random password (or a gMSA), and turn off RC4 for them.',
+  },
+  'asrep-roasting': {
+    title: 'AS-REP roasting: ticket issued without pre-authentication', severity: 'high', mitre: 'T1558.004', tactic: 'Credential Access',
+    explain: 'The domain controller gave out a ticket for an account that has "Do not require Kerberos preauthentication" set. The asker never proved they knew the password, and part of the answer can be cracked offline.',
+    respond: 'Block the address, turn pre-authentication back on for every listed account, and reset their passwords. If a legacy system needs it, give that account a long random password.',
+  },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
     explain: 'Nothing legitimate runs on this port, so any connection is reconnaissance or a mistake.',
@@ -154,6 +167,7 @@ export function createDetector(options = {}) {
   const portsByIp = new Map();   // ip -> [{ ts, port }]
   const missesByIp = new Map();  // ip -> [{ ts, path }]  (404s)
   const loginPostsByIp = new Map(); // ip -> [{ ts, path, status }]  (POSTs to login pages)
+  const weakTicketsByIp = new Map(); // ip -> [{ ts, service, user }]  (RC4 or DES service tickets)
   const blocked = new Map();     // ip -> { until, reason }
   const locked = new Map();      // user -> { until, reason }
   const open = new Map();        // dedupe key -> alert
@@ -163,7 +177,7 @@ export function createDetector(options = {}) {
   let seq = 0;
   let lastTs = 0;
 
-  const longest = Math.max(cfg.bruteForce.windowMs, cfg.spray.windowMs, cfg.distributed.windowMs, cfg.slow.windowMs, cfg.compromise.windowMs, cfg.scan.windowMs, cfg.web.windowMs, cfg.webLogin.windowMs);
+  const longest = Math.max(cfg.bruteForce.windowMs, cfg.spray.windowMs, cfg.distributed.windowMs, cfg.slow.windowMs, cfg.compromise.windowMs, cfg.scan.windowMs, cfg.web.windowMs, cfg.webLogin.windowMs, cfg.kerberoast.windowMs);
 
   function push(map, key, item, now) {
     let arr = map.get(key);
@@ -187,6 +201,8 @@ export function createDetector(options = {}) {
     'slow-brute-force': cfg.slow.windowMs,
     'distributed-brute-force': cfg.distributed.windowMs,
     'password-spray': cfg.spray.windowMs,
+    'kerberoasting': cfg.kerberoast.windowMs,
+    'asrep-roasting': cfg.asrep.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
   function raise(rule, key, now, fields) {
@@ -239,7 +255,50 @@ export function createDetector(options = {}) {
     else if (event.type === 'conn') ingestConn(event, now, out, emit);
     else if (event.type === 'http') ingestHttp(event, now, out, emit);
     else if (event.type === 'lockout') ingestLockout(event, now, out, emit);
+    else if (event.type === 'ticket') ingestTicket(event, now, out, emit);
     return out;
+  }
+
+  // Kerberos tickets that can be cracked offline. No password is guessed against the server, so the
+  // login rules never see these attacks: the only trace is which tickets were asked for, and how.
+  function ingestTicket(e, now, out, emit) {
+    const ip = e.ip || 'unknown';
+    const user = String(e.user ?? '').slice(0, 128);
+    const enc = String(e.encryption || 'unknown').slice(0, 16);
+    const s = touchIp(ip, now);
+    stats.tickets = (stats.tickets || 0) + 1;
+    if (user) s.users.add(user);
+
+    if (e.kind === 'as') {
+      if (!user) return;
+      const r = raise('asrep-roasting', ip, now, { ip, user, count: 1, detail: '', evidence: '' });
+      const accounts = [...new Set([...(r.alert.accounts || []), user])].slice(-20);
+      r.alert.accounts = accounts;
+      r.alert.count = accounts.length;
+      r.alert.detail = `${ip} got a ticket without pre-authentication for ${accounts.length} account${accounts.length === 1 ? '' : 's'}: ${accounts.slice(0, 8).join(', ')}${accounts.length > 8 ? ', ...' : ''}`;
+      r.alert.evidence = `event 4768, PreAuthType 0, latest ${user} (${enc})`;
+      emit(r);
+      block(ip, now, 'asrep-roasting', out.actions);
+      return;
+    }
+
+    // Only RC4 and DES are cheap to crack. A client that asks for AES is a modern client, not a roaster.
+    if (e.kind !== 'tgs' || (enc !== 'RC4' && enc !== 'DES')) return;
+    const service = String(e.service ?? '').toLowerCase().slice(0, 128);
+    if (!service) return;
+    const arr = push(weakTicketsByIp, ip, { ts: now, service, user }, now);
+    const burst = within(arr, now, cfg.kerberoast.windowMs);
+    const services = [...new Set(burst.map((b) => b.service))];
+    // One legacy app renewing an RC4 ticket for the one service it talks to is normal. Several services in minutes is a roast.
+    if (services.length >= cfg.kerberoast.services) {
+      const requesters = [...new Set(burst.map((b) => b.user).filter(Boolean))];
+      emit(raise('kerberoasting', ip, now, {
+        ip, user: requesters.at(-1), count: services.length, services: services.slice(0, 20),
+        detail: `${ip}${requesters.length ? ` (as ${requesters.slice(0, 3).join(', ')})` : ''} asked for ${enc} tickets to ${services.length} service accounts in ${fmtSpan(now - burst[0].ts)}`,
+        evidence: `services: ${services.slice(0, 8).join(', ')}${services.length > 8 ? ', ...' : ''}`,
+      }));
+      block(ip, now, 'kerberoasting', out.actions);
+    }
   }
 
   function ingestHttp(e, now, out, emit) {

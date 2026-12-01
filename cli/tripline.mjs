@@ -112,7 +112,7 @@ async function replay() {
     console.log(toMarkdown(det.snapshot(events.at(-1)?.ts || 0), { source: file }));
   } else {
     const span = events.length ? fmtSpan(events.at(-1).ts - events[0].ts) : '0s';
-    const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout']]
+    const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout'], ['ticket', 'crackable Kerberos ticket']]
       .map(([t, label]) => [events.filter((e) => e.type === t).length, label]).filter(([n]) => n).map(([n, l]) => `${n} ${l}${n === 1 ? '' : 's'}`).join(', ');
     console.log(`${paint.bold(file)}: ${kinds || '0 events'} over ${span}, ${alerts.length} alert(s)\n`);
     alerts.forEach(printAlert);

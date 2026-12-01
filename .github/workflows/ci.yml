@@ -38,3 +38,8 @@ jobs:
           set +e
           node cli/tripline.mjs replay samples/dc-security.xml --no-color
           test $? -eq 2
+      - name: Replay the sample Kerberoasting and AS-REP roasting log
+        run: |
+          set +e
+          node cli/tripline.mjs replay samples/dc-roasting.xml --no-color
+          test $? -eq 2
