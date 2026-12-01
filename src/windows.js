@@ -12,6 +12,13 @@
 //   4771  Kerberos pre-auth failed     Status 0x18 (wrong password) or 0x12 -> failure
 //   4776  NTLM credential validation   Status 0x0 -> success, 0xC000006A, 0xC0000064, 0xC0000234, 0xC0000072 -> failure
 // Other status codes (clock skew 0x25, expired password 0x17, and so on) are a broken client, not a guess, so they are skipped.
+//
+// Two Kerberos events become { type: 'ticket' } instead, because they are about stealing a ticket to crack offline:
+//   4769  Service ticket granted with RC4 or DES   -> { kind: 'tgs' }   (Kerberoasting, T1558.003)
+//   4768  TGT granted with PreAuthType 0           -> { kind: 'as' }    (AS-REP roasting, T1558.004)
+// A 4768 without pre-authentication is not a login: whoever asked never proved they knew the password.
+// AES tickets, computer accounts (FS01$), krbtgt renewals and failed requests are dropped, because a busy
+// domain controller writes thousands of those an hour and none of them can be cracked cheaply.
 // 4776 carries no address, only the computer name the client sent. That name becomes the source, prefixed
 // with "host:" so it can never be mistaken for an address (firewall export skips it).
 //
@@ -22,14 +29,15 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [4624, 4625, 4740, 4768, 4771, 4776];
+export const WINDOWS_EVENT_IDS = [4624, 4625, 4740, 4768, 4769, 4771, 4776];
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
   4625: { TargetUserName: 5, TargetDomainName: 6, SubStatus: 9, LogonType: 10, WorkstationName: 13, IpAddress: 19 },
   4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, WorkstationName: 11, IpAddress: 18 },
   4740: { TargetUserName: 0, TargetDomainName: 1 },
-  4768: { TargetUserName: 0, TargetDomainName: 1, Status: 6, IpAddress: 9 },
+  4768: { TargetUserName: 0, TargetDomainName: 1, Status: 6, TicketEncryptionType: 7, PreAuthType: 8, IpAddress: 9 },
+  4769: { TargetUserName: 0, ServiceName: 2, TicketEncryptionType: 5, IpAddress: 6, Status: 8 },
   4771: { TargetUserName: 0, Status: 4, IpAddress: 6 },
   4776: { TargetUserName: 1, Workstation: 2, Status: 3 },
 };
@@ -40,6 +48,8 @@ const KDC_UNKNOWN_PRINCIPAL = 0x6;
 const KDC_REVOKED = 0x12; // disabled, locked out or outside logon hours
 const KDC_PREAUTH_FAILED = 0x18; // wrong password
 const NTLM_OK = 0x0;
+// Ticket encryption types (RFC 3961 / 4757). Only these can be cracked fast enough to matter; AES (0x11, 0x12) cannot.
+const WEAK_CIPHERS = new Map([[0x1, 'DES'], [0x3, 'DES'], [0x17, 'RC4'], [0x18, 'RC4']]);
 const NTLM_FAIL = new Map([[0xc000006a, true], [0xc0000064, false], [0xc0000234, true], [0xc0000072, true]]); // status -> account exists
 
 const NO_SUCH_USER = 0xc0000064;
@@ -86,7 +96,7 @@ export function fromWindowsFields(id, ts, f) {
     return { type: 'lockout', ts, user: clean, host: String(f.TargetDomainName ?? '').trim().slice(0, 64), source: 'windows' };
   }
 
-  if (id === 4768 || id === 4771 || id === 4776) return fromDomainController(id, ts, clean, f);
+  if (id === 4768 || id === 4769 || id === 4771 || id === 4776) return fromDomainController(id, ts, clean, f);
 
   const logonType = toNumber(f.LogonType);
   const ip = cleanIp(f.IpAddress) || 'local';
@@ -101,6 +111,7 @@ export function fromWindowsFields(id, ts, f) {
 }
 
 function fromDomainController(id, ts, user, f) {
+  if (id === 4769) user = user.split('@')[0]; // 4769 names the requester with its realm: alice@CORP.EXAMPLE
   // Computer accounts (WS01$) fail pre-auth whenever their password drifts out of sync. That is not an attack.
   if (!user || user.endsWith('$') || user === 'krbtgt') return null;
   const status = toNumber(f.Status);
@@ -112,6 +123,19 @@ function fromDomainController(id, ts, user, f) {
     return { type: 'auth', ts, ip, user, ok: false, knownUser: NTLM_FAIL.get(status), protocol: 'ntlm', source: 'windows' };
   }
   const ip = cleanIp(f.IpAddress) || 'local';
+  const cipher = toNumber(f.TicketEncryptionType);
+  const ticket = { type: 'ticket', ts, ip, protocol: 'kerberos', source: 'windows' };
+  if (id === 4769) {
+    // TargetUserName is the account asking (alice@CORP.EXAMPLE). ServiceName is the account whose password the ticket is encrypted with.
+    const service = String(f.ServiceName ?? '').trim().toLowerCase().slice(0, 128);
+    if (status !== KDC_OK || !WEAK_CIPHERS.has(cipher)) return null;
+    if (!service || service.endsWith('$') || service === 'krbtgt' || service.startsWith('krbtgt/')) return null;
+    return { ...ticket, kind: 'tgs', user, service, encryption: WEAK_CIPHERS.get(cipher) };
+  }
+  // PreAuthType 0 with a ticket issued: the account has "Do not require Kerberos preauthentication" set, and anyone can ask for it.
+  if (id === 4768 && status === KDC_OK && toNumber(f.PreAuthType) === 0) {
+    return { ...ticket, kind: 'as', user, encryption: WEAK_CIPHERS.get(cipher) || (cipher === 0x11 || cipher === 0x12 ? 'AES' : 'unknown') };
+  }
   const base = { type: 'auth', ts, ip, user, protocol: 'kerberos', source: 'windows' };
   if (id === 4768 && status === KDC_OK) return { ...base, ok: true, knownUser: true };
   if (id === 4768 && status === KDC_UNKNOWN_PRINCIPAL) return { ...base, ok: false, knownUser: false };

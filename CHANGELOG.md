@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.7.0 (2026-12-01)
+
+### Added
+* New rule **Kerberoasting** (T1558.003). One address that gets RC4 or DES service tickets (event 4769) for 3 or more service accounts within 10 minutes raises a high alert and is blocked. The alert names the requesting account and lists the services, so you know which passwords to change.
+* New rule **AS-REP roasting** (T1558.004). A ticket issued without pre-authentication (event 4768, PreAuthType 0) raises a high alert and blocks the address. One alert collects every account that address roasted.
+* False positive guards: AES tickets, computer accounts ending in `$`, `krbtgt` renewals, failed requests, a legacy app renewing one RC4 ticket all day, and three services spread over more than ten minutes never alert.
+* `samples/dc-roasting.xml` with one Kerberoaster, one AS-REP roaster and realistic noise. CI replays it.
+* The live feed, the incident report and `replay` show crackable Kerberos tickets.
+* 5 tests (68 in total), including IPv6 sources, firewall export and a hostile service name that tries to break the report.
+
+### Fixed
+* A 4768 without pre-authentication used to count as a successful login. After a few wrong guesses it could raise **Successful login after many failures** for someone who never knew the password. It is now an AS-REP roasting alert instead.
+
 ## 1.6.0 (2026-11-30)
 
 ### Added
