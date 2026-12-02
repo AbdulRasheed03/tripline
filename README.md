@@ -31,6 +31,7 @@ From web server access logs (nginx, Apache):
 | Directory brute forcing | 20 requests for missing pages from one address within 60 s | T1595.003 | Block the address |
 | Web login brute force | 10 POSTs to a login page (`wp-login.php`, `xmlrpc.php`, `/login`, `/signin`, `/users/sign_in`, `Login.aspx` and similar) from one address within 60 s, whatever the status. A lone redirect among the failures is called out as a possible successful login | T1110 | Block the address |
 | Injection or traversal in a URL | SQL, script, command or path traversal syntax, after URL decoding (twice, to catch double encoding) | T1190 | Block the address |
+| Java RCE exploit (Log4Shell, Spring4Shell) | A `${jndi:...}` lookup in the URL, User-Agent or Referer, found even when disguised as `${${lower:j}ndi:...}`, `${${::-j}${::-n}di:...}` or `${env:X:-j}`. Or a `class.module.classLoader` parameter. The alert names the CVE and the callback host to hunt for | T1190 | **Critical.** Block the address, whatever the status code |
 | Probe for secrets | Requests for `.env`, `.git/config`, database dumps, `phpinfo.php`, `server-status` and similar | T1083 | Alert |
 | Secret file served | Any of those answered with 2xx | T1552.001 | **Critical.** Block the address. Its own alert per file, so later probes can never bury it. Admin pages (`phpmyadmin`, `server-status`, `phpinfo.php`) still alert but do not block, so an admin is not locked out of their own server |
 
@@ -115,7 +116,7 @@ node cli/tripline.mjs replay /var/log/nginx/access.log
 node cli/tripline.mjs replay samples/access.log --md > incident.md   # Markdown incident report
 ```
 
-The included [samples/access.log](samples/access.log) has an sqlmap run, a gobuster burst, someone fetching `/.git/config` (and getting it), and a path traversal attempt, mixed with normal visitors whose URLs only *look* dangerous (`/blog/union-select-guide`, `?q=O'Brien`). Tripline flags every attacker and none of the visitors.
+The included [samples/access.log](samples/access.log) has an sqlmap run, a gobuster burst, someone fetching `/.git/config` (and getting it), a path traversal attempt, a disguised Log4Shell payload in a User-Agent and a Spring4Shell probe from IPv6, mixed with normal visitors whose URLs only *look* dangerous (`/blog/union-select-guide`, `?q=O'Brien`, a blog post about Log4j). Tripline flags every attacker and none of the visitors.
 
 The incident report has a summary, the alerts ordered by severity with MITRE links, the analyst guidance for each, the sources and a block list. Text that came from the attacker is always neutralised (no backticks, pipes or newlines, and inside a code span), so a hostile username or URL cannot inject links or fake sections into your ticket. The dashboard has the same report on its **Incident report** button.
 
@@ -229,6 +230,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 * **No geolocation or reputation.** Impossible-travel and known-bad-IP checks need online services, which this lab avoids.
 * **NTLM names a computer, not an address.** The workstation name in event 4776 is whatever the client chose to send, so an attacker can change it or leave it empty. Use it as a lead, and find the real address in DHCP, DNS or the 4624 on the target server.
 * **Kerberoasting one account stays under the threshold.** A careful attacker who asks for a single RC4 ticket looks like the legacy app that renews one ticket all day. Three services in ten minutes is the default; lower `kerberoast.services` to 1 if your domain has no RC4 at all, which is the real fix anyway.
+* **Access logs only show some of a request.** Tripline sees the URL, User-Agent and Referer. Log4Shell sent in another header (such as `X-Api-Version`) or Spring4Shell sent in a POST body never reaches the log, so it cannot be seen here. A web application firewall or the application's own log covers those.
 * **Blocking is application level.** Tripline refuses logins; it does not change the firewall. `replay --firewall` prints `nftables`, `ufw`, `fail2ban` or `iptables` commands, but a person has to run them, on purpose.
 
 ## Tests
@@ -237,7 +239,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 npm test
 ```
 
-68 tests cover each rule at and just below its threshold, firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
+73 tests cover each rule at and just below its threshold, Log4Shell hidden behind nine real obfuscation tricks and Spring4Shell (with articles about Log4j and harmless `${...}` text that must stay quiet), firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
 
 ## Project layout
 
@@ -254,7 +256,7 @@ cli/tripline.mjs   serve, attack, replay, watch
 web/               Dashboard, browser demo lab, portal page
 tests/             node --test suites
 samples/auth.log   Example SSH log with four attackers
-samples/access.log Example nginx log with five web attackers and normal visitors
+samples/access.log Example nginx log with seven web attackers and normal visitors
 samples/security.xml Example Windows Security log with three attackers and Windows noise
 samples/dc-security.xml Example domain controller log with Kerberos and NTLM attackers
 samples/dc-roasting.xml Example domain controller log with Kerberoasting and AS-REP roasting

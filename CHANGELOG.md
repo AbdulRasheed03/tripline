@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.8.0 (2026-12-02)
+
+### Added
+* New rule **Java remote code execution exploit** (T1190, critical). It catches Log4Shell (CVE-2021-44228) and Spring4Shell (CVE-2022-22965) in nginx and Apache access logs, and blocks the address whatever the status code, because Log4Shell works while the request is being logged.
+* Log4Shell is found in the URL, the User-Agent and the Referer, which is where real scanners put it. Disguised payloads are unwrapped the way Log4j itself does it, innermost lookup first: `${lower:j}`, `${upper:j}`, `${::-j}`, `${env:X:-j}`, `${sys:X:-j}`, `${date:'j'}` and unknown lookups such as `${hostName}`. Unwrapping is bounded, so deep nesting cannot slow the engine down.
+* The alert names the CVE and the callback host (for example `ldap://callback.attacker.example:1389`), so you know which outbound connection to look for. The host is attacker text, so only host characters are kept.
+* The access log parser now keeps the Referer when there is one.
+* `samples/access.log` has two more attackers (a disguised Log4Shell User-Agent and an IPv6 Spring4Shell probe) and a reader of a Log4j blog post who must stay quiet.
+* 5 tests (73 in total), including false-positive guards for articles about Log4Shell, `${jndi}` without a protocol, dollar signs in a User-Agent, Spring docs, and a hostile callback host that tries to break the report.
+
+### Changed
+* A `${jndi:...}` in a URL used to raise the generic **Injection or traversal attempt in a URL**. It now raises the more specific critical alert instead, once.
+
 ## 1.7.0 (2026-12-01)
 
 ### Added
