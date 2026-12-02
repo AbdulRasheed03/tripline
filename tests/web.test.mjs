@@ -69,7 +69,7 @@ test('a served secret is its own critical alert and is never overwritten by late
 
 test('the sample access.log: every attacker caught, no normal visitor flagged', () => {
   const events = parseLog(readFileSync(new URL('../samples/access.log', import.meta.url), 'utf8'));
-  assert.equal(events.length, 108);
+  assert.equal(events.length, 113);
   const det = createDetector();
   const alerts = rulesOf(det, events);
   const got = alerts.map((a) => `${a.rule} ${a.ip}`).sort();
@@ -78,6 +78,8 @@ test('the sample access.log: every attacker caught, no normal visitor flagged', 
     'web-injection 203.0.113.120',
     'web-injection 203.0.113.50',
     'web-login-bruteforce 203.0.113.80',
+    'web-rce-exploit 198.51.100.77',
+    'web-rce-exploit 2001:db8::bad',
     'web-scanner 198.51.100.40',
     'web-scanner 203.0.113.50',
     'web-secret-exposed 192.0.2.77',

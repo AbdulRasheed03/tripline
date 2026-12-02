@@ -14,7 +14,7 @@ const ISO = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2
 
 // nginx / Apache "combined" (and "common", without referrer and User-Agent):
 // 203.0.113.9 - - [24/Nov/2026:02:10:01 +0800] "GET /wp-login.php HTTP/1.1" 404 153 "-" "Mozilla/5.0 ..."
-const ACCESS = /^(\S+) \S+ \S+ \[(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2}) ([+-]\d{4})\] "([A-Z]+) (\S+)(?: [^"]*)?" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?/;
+const ACCESS = /^(\S+) \S+ \S+ \[(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}:\d{2}:\d{2}) ([+-]\d{4})\] "([A-Z]+) (\S+)(?: [^"]*)?" (\d{3}) \S+(?: "([^"]*)" "([^"]*)")?/;
 
 function parseAccess(s) {
   const m = ACCESS.exec(s);
@@ -22,7 +22,10 @@ function parseAccess(s) {
   const mon = MONTHS[m[3].toLowerCase()];
   if (mon === undefined) return null;
   const iso = `${m[4]}-${String(mon + 1).padStart(2, '0')}-${m[2]}T${m[5]}${m[6].slice(0, 3)}:${m[6].slice(3)}`;
-  return { type: 'http', ts: Date.parse(iso), ip: m[1], method: m[7], path: m[8], status: Number(m[9]), ua: m[10] || '', source: 'web' };
+  const e = { type: 'http', ts: Date.parse(iso), ip: m[1], method: m[7], path: m[8], status: Number(m[9]), ua: m[11] || '', source: 'web' };
+  // The Referer is kept only when there is one: Log4Shell payloads are often sent there.
+  if (m[10] && m[10] !== '-') e.referer = m[10];
+  return e;
 }
 
 const SSH_FAILED = /^Failed (?:password|publickey|keyboard-interactive\/pam|none) for (invalid user )?(.*?) from (\S+) port \d+/;

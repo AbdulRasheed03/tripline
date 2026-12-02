@@ -83,7 +83,8 @@ test('replay --firewall prints only a script and keeps exit code 2', () => {
   assert.equal(r.status, 2, r.stderr);
   const cmds = commands(r.stdout);
   assert.ok(cmds.length >= 3);
-  assert.ok(cmds.every((l) => l.startsWith('iptables -I INPUT -s ')), r.stdout);
+  assert.ok(cmds.every((l) => /^ip6?tables -I INPUT -s /.test(l)), r.stdout);
+  assert.ok(cmds.some((l) => l.startsWith('ip6tables -I INPUT -s 2001:db8::bad ')), 'the IPv6 Spring4Shell attacker uses ip6tables');
   const bad = spawnSync(process.execPath, [CLI, 'replay', 'samples/access.log', '--firewall', 'pf'], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /nftables, ufw, fail2ban, iptables/);

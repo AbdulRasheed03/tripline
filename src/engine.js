@@ -6,12 +6,12 @@
 // Event shapes:
 //   { type: 'auth', ts, ip, user, ok, knownUser?, injection?, source? }
 //   { type: 'conn', ts, ip, port, service? }
-//   { type: 'http', ts, ip, method, path, status, ua? }        (web server access logs)
+//   { type: 'http', ts, ip, method, path, status, ua?, referer? }  (web server access logs)
 //   { type: 'lockout', ts, user, host? }                       (Windows event 4740: the OS locked an account)
 //   { type: 'ticket', ts, ip, kind: 'tgs'|'as', user, service?, encryption }  (Kerberos 4769 RC4/DES, 4768 without pre-auth)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.7.0';
+export const VERSION = '1.8.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -86,6 +86,11 @@ export const RULES = {
     explain: 'The request path or query string contains SQL, script, template or path traversal syntax. Someone is trying to break the application.',
     respond: 'Block the address, then check the application log for the same request. A 200 or 500 response deserves a closer look.',
   },
+  'web-rce-exploit': {
+    title: 'Java remote code execution exploit (Log4Shell or Spring4Shell)', severity: 'critical', mitre: 'T1190', tactic: 'Initial Access',
+    explain: 'The request carries a known exploit for a Java library bug: Log4Shell (CVE-2021-44228), a ${jndi:...} string that makes a vulnerable Log4j call out to the attacker\'s server, or Spring4Shell (CVE-2022-22965), a class.module.classLoader parameter that writes a web shell. Log4Shell hides anywhere that gets logged, such as the User-Agent or Referer, and is often disguised with ${lower:j} or ${::-j} tricks. The HTTP status says nothing about success: the attack works while the request is logged.',
+    respond: 'Block the address. Check whether the server made any outbound LDAP, RMI or DNS connection to the callback host in the alert, and look for new .jsp files in the web root. Patch Log4j to 2.17.1 or later and Spring to 5.3.18 or later.',
+  },
   'web-sensitive-probe': {
     title: 'Probe for secrets or admin files', severity: 'medium', mitre: 'T1083', tactic: 'Discovery',
     explain: 'The address asked for files that should never be public, such as .env, .git/config or database dumps. These leak passwords and keys when they exist.',
@@ -149,6 +154,55 @@ function decodeSafe(s) {
   let out = String(s ?? '');
   for (let i = 0; i < 2; i++) { try { const d = decodeURIComponent(out.replace(/\+/g, ' ')); if (d === out) break; out = d; } catch { break; } }
   return out;
+}
+
+// Log4Shell payloads are usually disguised so a plain "${jndi:" search misses them:
+//   ${${lower:j}ndi:...}   ${${::-j}${::-n}di:...}   ${${env:X:-j}ndi${env:X:-:}...}   ${${date:'j'}ndi:...}
+// Log4j resolves the innermost ${...} first, so we do the same, a bounded number of times,
+// until a lookup whose body starts with "jndi:" appears. Returns that body ("jndi:ldap://host/a") or null.
+const INNER_LOOKUP = /\$\{([^${}]*)\}/g;
+function resolveLookup(body) {
+  let m = /^(?:lower|upper):(.*)$/is.exec(body);
+  if (m) return m[1];
+  m = /^date:'([^']*)'$/is.exec(body);
+  if (m) return m[1];
+  const def = body.indexOf(':-'); // ${env:NAME:-x}, ${sys:NAME:-x}, ${::-x}: the default value is what an attacker controls
+  if (def >= 0) return body.slice(def + 2);
+  return ''; // an unknown lookup such as ${hostName} resolves to something the attacker does not choose
+}
+export function findJndi(text) {
+  let s = String(text ?? '').slice(0, 4096);
+  if (!s.includes('${')) return null;
+  for (let i = 0; i < 25; i++) {
+    let found = null;
+    const next = s.replace(INNER_LOOKUP, (all, body) => {
+      if (/^\s*jndi\s*:/i.test(body)) { found ??= body.trim(); return ''; }
+      return resolveLookup(body);
+    });
+    if (found) return found;
+    if (next === s) return null;
+    s = next;
+  }
+  return null;
+}
+// The callback host is an indicator of compromise worth sharing. It is attacker text, so keep only host characters.
+function jndiCallback(body) {
+  const m = /^jndi\s*:\s*([a-z]+)\s*:\s*\/\/([^/\s?#]{1,200})/i.exec(body);
+  if (!m) return { proto: '', host: '' };
+  return { proto: m[1].toLowerCase().slice(0, 10), host: m[2].replace(/[^A-Za-z0-9.\-:[\]_]/g, '').slice(0, 100) };
+}
+// Spring4Shell: a request parameter that walks from a bound object to Tomcat's class loader.
+const SPRING4SHELL = /\bclass\s*(\.|\[\s*['"]?)\s*module\s*(['"]?\s*\]\s*)?(\.|\[\s*['"]?)\s*classLoader\b/i;
+
+// Which known Java RCE exploit, if any, a request carries. Looks at the path and every logged header we have.
+export function detectJavaExploit(fields) {
+  for (const [where, raw] of fields) {
+    const text = decodeSafe(String(raw ?? '').slice(0, 4096));
+    const jndi = findJndi(text);
+    if (jndi) return { exploit: 'Log4Shell', cve: 'CVE-2021-44228', where, ...jndiCallback(jndi) };
+    if (where === 'URL' && SPRING4SHELL.test(text)) return { exploit: 'Spring4Shell', cve: 'CVE-2022-22965', where, proto: '', host: '' };
+  }
+  return null;
 }
 
 export function detectInjection(...fields) {
@@ -317,7 +371,24 @@ export function createDetector(options = {}) {
       block(ip, now, 'web-scanner', out.actions);
     }
 
-    const injection = detectInjection(decoded);
+    // Known Java RCE exploits get their own critical alert. Log4Shell is usually sent in a header,
+    // because any logged text triggers it, so the User-Agent and Referer are checked as well as the URL.
+    const rce = detectJavaExploit([['URL', path], ['User-Agent', e.ua], ['Referer', e.referer]]);
+    if (rce) {
+      const callback = rce.host ? `${rce.proto}://${rce.host}` : '';
+      const header = rce.where === 'User-Agent' ? e.ua : e.referer;
+      const r = raise('web-rce-exploit', ip, now, {
+        ip, count: s.requests, status, exploit: rce.exploit, cve: rce.cve, callback,
+        detail: `${rce.exploit} (${rce.cve}) attempt in the ${rce.where} from ${ip} (answered ${status})${callback ? `. Callback ${callback}` : ''}`,
+        evidence: rce.where === 'URL' ? shown : `${shown}; ${rce.where}: ${String(header).slice(0, 160)}`,
+      });
+      if (callback) r.alert.callbacks = [...new Set([...(r.alert.callbacks || []), callback])].slice(-8);
+      emit(r);
+      block(ip, now, 'web-rce-exploit', out.actions);
+    }
+
+    // The generic rule would see the same ${jndi:...} again. One alert per request is enough.
+    const injection = rce && rce.where === 'URL' ? null : detectInjection(decoded);
     if (injection) {
       emit(raise('web-injection', ip, now, { ip, count: s.requests, pattern: injection, status, detail: `${injection} in a request from ${ip} (answered ${status})`, evidence: shown }));
       block(ip, now, 'web-injection', out.actions);
