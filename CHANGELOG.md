@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0 (2026-12-03)
+
+### Added
+* **Case files.** `tripline replay <log> --save case.jsonl` writes what the replay found: alerts, blocks, account locks and the sources that raised alerts. `tripline replay case.jsonl` opens it again without running the rules, and `--md`, `--json` and `--firewall` give the same report and commands as the original replay. Exit code 2 still means high or critical.
+* The format is JSON Lines (a header, then one record per line), so a case can be grepped, read with `jq` or sent to a SIEM.
+* New pure module `src/casefile.js`.
+* 5 tests (78 in total): every sample saves and reopens with an identical incident report and firewall commands, and a tampered case file cannot downgrade a severity, rewrite the advice, add a rule, get a shell command or loopback into the firewall output, inject a heading into the report or pollute an object prototype. False-positive guards make sure logs, JSON event lines and attacker text that merely mentions the format are never read as a case file.
+
+### Security
+* A case file is untrusted input. Every field is checked and cut to size, broken lines and unknown rules are skipped and counted, and the title, severity, MITRE technique and advice always come from the built-in rule table, never from the file. Rule advice is not saved at all, and passwords never were in an alert.
+* `--save` refuses to overwrite the log being replayed, and to re-save a case file.
 ## 1.8.0 (2026-12-02)
 
 ### Added
