@@ -4,15 +4,19 @@
 //   tripline attack  <scenario> [--port 3000] [--speed 2]                       attack your own lab
 //   tripline replay  <logfile> [--year 2026] [--json | --md]                    analyze a saved log (SSH, web or Windows)
 //   tripline replay  <logfile> --firewall nftables|ufw|fail2ban|iptables [--jail sshd]   print block commands (never runs them)
+//   tripline replay  <logfile> --save case.jsonl                                save alerts, blocks and locks as a case file
+//   tripline replay  <case.jsonl> [--md | --json | --firewall ...]              open a saved case file again
 //   tripline watch   <logfile>                                                  alert on a live log in the terminal
 
-import { readFile, open, stat } from 'node:fs/promises';
+import { readFile, writeFile, open, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { watchFile } from 'node:fs';
 import { createDetector, SEVERITY_RANK, fmtSpan } from '../src/engine.js';
 import { parseLine, parseLog, decodeText } from '../src/parsers.js';
 import { looksLikeFlattenedWinEvent } from '../src/windows.js';
 import { toMarkdown } from '../src/report.js';
 import { toFirewall, FIREWALL_FORMATS } from '../src/firewall.js';
+import { toCaseFile, parseCaseFile, caseSnapshot } from '../src/casefile.js';
 import { createLab } from '../server/lab.mjs';
 import { runScenario, SCENARIOS } from '../server/attacks.mjs';
 
@@ -20,7 +24,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0] && !argv[0].startsWith('-') ? argv.shift() : 'serve';
 const flag = (name) => argv.includes(`--${name}`);
 const opt = (name, def) => { const i = argv.indexOf(`--${name}`); return i >= 0 && argv[i + 1] ? argv[i + 1] : def; };
-const VALUE_FLAGS = new Set(['port', 'host', 'watch', 'year', 'speed', 'firewall', 'jail']);
+const VALUE_FLAGS = new Set(['port', 'host', 'watch', 'year', 'speed', 'firewall', 'jail', 'save']);
 const positional = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i].startsWith('--')) { if (VALUE_FLAGS.has(argv[i].slice(2))) i++; continue; }
@@ -84,10 +88,26 @@ async function attack() {
 
 async function replay() {
   const file = positional[0];
-  if (!file) { console.error('Usage: tripline replay <logfile> [--year 2026] [--json | --md | --firewall nftables|ufw|fail2ban|iptables]'); process.exit(1); }
+  if (!file) { console.error('Usage: tripline replay <logfile> [--year 2026] [--json | --md | --firewall nftables|ufw|fail2ban|iptables] [--save case.jsonl]'); process.exit(1); }
   const firewall = opt('firewall');
   if (flag('firewall') && !FIREWALL_FORMATS.includes(firewall)) { console.error(`--firewall needs one of: ${FIREWALL_FORMATS.join(', ')}`); process.exit(1); }
+  const save = opt('save');
+  if (flag('save') && !save) { console.error('--save needs a file name, for example --save case.jsonl'); process.exit(1); }
   const text = decodeText(await readFile(file));
+
+  // A case file saved earlier: show what was found without running the rules again.
+  const saved = parseCaseFile(text);
+  if (saved) {
+    if (save) { console.error(`${file} is already a case file. Use --save when replaying a log.`); process.exit(1); }
+    if (saved.newer) console.error(paint.medium(`${file} was saved by a newer Tripline (case format ${saved.meta.version}). Some details may be missing.`));
+    if (saved.skipped) console.error(paint.medium(`Skipped ${saved.skipped} line(s) of ${file} that are not valid case records.`));
+    const when = saved.meta.savedAt ? `, saved ${new Date(saved.meta.savedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+    return showResults({
+      file, events: saved.meta.events, alerts: saved.alerts, blocks: saved.blocks, snap: caseSnapshot(saved), firewall,
+      heading: `case file from ${saved.meta.source || 'an unnamed log'}${when}: ${saved.meta.events} events, ${saved.alerts.length} alert(s)`,
+    });
+  }
+
   const events = parseLog(text, { year: Number(opt('year', new Date().getFullYear())) }).sort((a, b) => a.ts - b.ts);
   if (!events.length && looksLikeFlattenedWinEvent(text)) {
     console.error(paint.high('This looks like Get-WinEvent output without its fields. Export it again with:'));
@@ -97,26 +117,39 @@ async function replay() {
   const det = createDetector({ autoBlock: !flag('no-block') });
   const raised = new Set();
   const blocks = [];
+  const locks = [];
   for (const e of events) {
     const r = det.ingest(e);
     r.alerts.forEach((a) => raised.add(a));
     blocks.push(...r.actions.filter((a) => a.type === 'block'));
+    locks.push(...r.actions.filter((a) => a.type === 'lock'));
   }
   const alerts = [...raised];
+  const snap = det.snapshot(events.at(-1)?.ts || 0);
+  if (save) {
+    if (resolve(save) === resolve(file)) { console.error('--save would overwrite the log you are replaying. Pick another file name.'); process.exit(1); }
+    await writeFile(save, toCaseFile({ alerts, blocks, locks, attackers: snap.attackers }, { source: file, savedAt: Date.now(), events: events.length, endedAt: events.at(-1)?.ts, stats: snap.stats }));
+    // stderr, so --md, --json and --firewall output on stdout stays clean.
+    console.error(`Saved ${alerts.length} alert(s), ${blocks.length} block(s) and ${locks.length} account lock(s) to ${save}`);
+  }
+  const span = events.length ? fmtSpan(events.at(-1).ts - events[0].ts) : '0s';
+  const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout'], ['ticket', 'crackable Kerberos ticket']]
+    .map(([t, label]) => [events.filter((e) => e.type === t).length, label]).filter(([n]) => n).map(([n, l]) => `${n} ${l}${n === 1 ? '' : 's'}`).join(', ');
+  showResults({ file, events: events.length, alerts, blocks, snap, firewall, heading: `${kinds || '0 events'} over ${span}, ${alerts.length} alert(s)` });
+}
+
+// The same output whether the results came from a log or from a saved case file.
+function showResults({ file, events, alerts, blocks, snap, firewall, heading }) {
   if (firewall) {
     // Only the commands go to stdout, so the output can be saved as a script and reviewed before anyone runs it.
     process.stdout.write(toFirewall(blocks, firewall, { source: file, jail: opt('jail') }));
   } else if (flag('json')) {
-    console.log(JSON.stringify({ events: events.length, alerts }, null, 2));
+    console.log(JSON.stringify({ events, alerts }, null, 2));
   } else if (flag('md')) {
-    console.log(toMarkdown(det.snapshot(events.at(-1)?.ts || 0), { source: file }));
+    console.log(toMarkdown(snap, { source: file }));
   } else {
-    const span = events.length ? fmtSpan(events.at(-1).ts - events[0].ts) : '0s';
-    const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout'], ['ticket', 'crackable Kerberos ticket']]
-      .map(([t, label]) => [events.filter((e) => e.type === t).length, label]).filter(([n]) => n).map(([n, l]) => `${n} ${l}${n === 1 ? '' : 's'}`).join(', ');
-    console.log(`${paint.bold(file)}: ${kinds || '0 events'} over ${span}, ${alerts.length} alert(s)\n`);
+    console.log(`${paint.bold(file)}: ${heading}\n`);
     alerts.forEach(printAlert);
-    const snap = det.snapshot(events.at(-1)?.ts || 0);
     const flagged = snap.attackers.filter((a) => a.alerts > 0);
     if (flagged.length) {
       console.log(`\n${paint.bold('Sources that raised alerts')}`);

@@ -159,6 +159,22 @@ The dashboard has the same export: pick a format next to **Firewall commands** a
 * Log text is written by attackers, so an address must pass a strict IPv4 or IPv6 check before it can appear in a command. A line such as `203.0.113.7; rm -rf /` is skipped and shown as a comment. Loopback and `0.0.0.0` / `::` are skipped too, so the commands can never lock the machine out of itself. IPv4-mapped IPv6 folds into the plain address.
 * Alerts that do not block (secret probes, decoy touches, Windows lockouts, distributed brute force, which locks the account instead) are not in the list. `--no-block` gives an empty list.
 
+### Save a case and open it again
+
+A replay of a big log can take a while, and the results vanish when the command ends. Add `--save` and Tripline writes what it found to a case file: the alerts, the blocks, the account locks and the busiest sources. Open it again later with the same `replay` command. Nothing is detected twice, and the incident report and firewall commands come out exactly as they did the first time.
+
+```bash
+node cli/tripline.mjs replay /var/log/nginx/access.log --save case-0412.jsonl
+node cli/tripline.mjs replay case-0412.jsonl                       # the alerts again, exit code 2 still means high or critical
+node cli/tripline.mjs replay case-0412.jsonl --md > incident.md    # the same incident report
+node cli/tripline.mjs replay case-0412.jsonl --firewall ufw        # the same block commands
+```
+
+* The file is JSON Lines: a header line, then one record per alert, block, lock and source. You can `grep` it, read it with `jq`, or ship it to a SIEM.
+* It keeps findings, not passwords. Alerts never held passwords in the first place, and the rule's advice text is not saved at all.
+* A case file can be edited by anyone who can reach it, so opening one is treated like reading a log. Every field is checked and cut to size. Broken lines and unknown rules are skipped and counted. The title, severity, MITRE technique and advice always come from Tripline's own rule table, so an edited file cannot turn a critical alert into an info one. Addresses still pass the strict check before they reach a firewall command, and the report still escapes every value.
+* `--save` refuses to overwrite the log you are replaying.
+
 ### Windows servers and workstations
 
 Export the Security log from an elevated PowerShell, then replay it. Two formats work:
@@ -226,7 +242,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 
 * **Shared addresses.** Many users behind one office NAT or mobile carrier look like one source. A busy office can trip the brute force rule. Real deployments allow-list known egress addresses.
 * **Thresholds are guesses.** 8 failures per minute suits a small portal. Tune them in [src/engine.js](src/engine.js) (`DEFAULTS`) for your traffic.
-* **State is in memory.** Restarting the server forgets blocks and history. A production version would persist state and share it across servers.
+* **State is in memory.** Restarting the live server forgets blocks and history. `replay --save` keeps the results of a log you investigated, but the live lab does not save its own state yet, and nothing is shared across servers.
 * **No geolocation or reputation.** Impossible-travel and known-bad-IP checks need online services, which this lab avoids.
 * **NTLM names a computer, not an address.** The workstation name in event 4776 is whatever the client chose to send, so an attacker can change it or leave it empty. Use it as a lead, and find the real address in DHCP, DNS or the 4624 on the target server.
 * **Kerberoasting one account stays under the threshold.** A careful attacker who asks for a single RC4 ticket looks like the legacy app that renews one ticket all day. Three services in ten minutes is the default; lower `kerberoast.services` to 1 if your domain has no RC4 at all, which is the real fix anyway.
@@ -239,7 +255,7 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 npm test
 ```
 
-73 tests cover each rule at and just below its threshold, Log4Shell hidden behind nine real obfuscation tricks and Spring4Shell (with articles about Log4j and harmless `${...}` text that must stay quiet), firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
+78 tests cover each rule at and just below its threshold, Log4Shell hidden behind nine real obfuscation tricks and Spring4Shell (with articles about Log4j and harmless `${...}` text that must stay quiet), firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, case files that save and reopen every sample with the same report and firewall commands (and tampered ones that try to downgrade a severity, add a rule, smuggle a shell command or pollute an object prototype), the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
 
 ## Project layout
 
@@ -249,6 +265,7 @@ src/parsers.js     OpenSSH auth.log, nginx / Apache access log and JSON line par
 src/windows.js     Windows Security events 4624, 4625, 4740, 4768, 4769, 4771 and 4776 (XML or Get-WinEvent JSON)
 src/report.js      Markdown incident report (pure, shared by CLI and dashboard)
 src/firewall.js    Block list to nftables / ufw / fail2ban / iptables commands (pure, prints only)
+src/casefile.js    Save alerts, blocks and locks as a JSON Lines case file, and read one back safely (pure)
 src/labdata.js     Demo accounts and attack wordlists
 server/lab.mjs     Live server: portal, decoys, event stream, control API
 server/attacks.mjs Attack simulator (loopback only)
@@ -265,7 +282,7 @@ samples/dc-roasting.xml Example domain controller log with Kerberoasting and AS-
 ## Roadmap
 
 * Golden and silver ticket hints (4769 for a service with no matching 4768 logon, odd ticket lifetimes)
-* Persist alerts to a file and replay them into the dashboard
+* Open a saved case file in the dashboard, and let the live lab save its alerts as it goes
 
 ## Licence
 
