@@ -9,9 +9,10 @@
 //   { type: 'http', ts, ip, method, path, status, ua?, referer? }  (web server access logs)
 //   { type: 'lockout', ts, user, host? }                       (Windows event 4740: the OS locked an account)
 //   { type: 'ticket', ts, ip, kind: 'tgs'|'as', user, service?, encryption }  (Kerberos 4769 RC4/DES, 4768 without pre-auth)
+//   { type: 'admin', ts, kind: 'log-cleared'|'group-add', actor, host?, group?, member?, eventId? }  (Windows 1102, 4728/4732/4756)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.9.0';
+export const VERSION = '1.10.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -24,6 +25,7 @@ export const DEFAULTS = {
   webLogin: { posts: 10, windowMs: 60_000 },               // one IP posting to a login page again and again
   kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
   asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
+  persistence: { windowMs: 3_600_000 },                    // a log clear or group change this soon after a suspected compromise is tied to it
   autoBlock: true,
   blockMs: 300_000,
   lockMs: 300_000,
@@ -115,6 +117,16 @@ export const RULES = {
     title: 'AS-REP roasting: ticket issued without pre-authentication', severity: 'high', mitre: 'T1558.004', tactic: 'Credential Access',
     explain: 'The domain controller gave out a ticket for an account that has "Do not require Kerberos preauthentication" set. The asker never proved they knew the password, and part of the answer can be cracked offline.',
     respond: 'Block the address, turn pre-authentication back on for every listed account, and reset their passwords. If a legacy system needs it, give that account a long random password.',
+  },
+  'audit-log-cleared': {
+    title: 'Windows Security log was cleared', severity: 'critical', mitre: 'T1070.001', tactic: 'Defense Evasion',
+    explain: 'Someone wiped the Security log (event 1102). Intruders do this to erase the record of what they did. Admins almost never need to, because the log rolls over on its own.',
+    respond: 'Treat the computer as compromised. Find out who the account belongs to and whether they meant to do it. Pull the copy your log collector or SIEM already has, because the local history is gone.',
+  },
+  'privileged-group-add': {
+    title: 'Account added to a privileged group', severity: 'high', mitre: 'T1098.007', tactic: 'Persistence',
+    explain: 'An account was added to a group that controls the computer or the domain, such as Administrators or Domain Admins (event 4728, 4732 or 4756). Attackers do this to keep their access after a password reset. It is also a normal admin task, so check it against a change ticket.',
+    respond: 'Ask the person who made the change whether it was planned. If nobody can explain it, remove the member, disable both accounts and look at everything they did since.',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -257,6 +269,7 @@ export function createDetector(options = {}) {
     'password-spray': cfg.spray.windowMs,
     'kerberoasting': cfg.kerberoast.windowMs,
     'asrep-roasting': cfg.asrep.windowMs,
+    'privileged-group-add': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
   function raise(rule, key, now, fields) {
@@ -310,7 +323,55 @@ export function createDetector(options = {}) {
     else if (event.type === 'http') ingestHttp(event, now, out, emit);
     else if (event.type === 'lockout') ingestLockout(event, now, out, emit);
     else if (event.type === 'ticket') ingestTicket(event, now, out, emit);
+    else if (event.type === 'admin') ingestAdmin(event, now, out, emit);
     return out;
+  }
+
+  // What an intruder does once inside: wipe the evidence, or make sure they can come back.
+  // These events have no address and nothing to block. Their value is the link to a login Tripline already
+  // flagged: when the account that made the change (or was added) was just guessed, the alert says so and
+  // carries that address, so it lands in the report's indicators next to the break-in.
+  function ingestAdmin(e, now, out, emit) {
+    const host = String(e.host || '').slice(0, 64);
+    const actor = String(e.actor || '').slice(0, 128);
+    const by = actor ? `"${actor}"` : 'an unknown account';
+    const where = host ? ` on ${host}` : '';
+    if (e.kind === 'log-cleared') {
+      stats.logClears = (stats.logClears || 0) + 1;
+      const link = recentCompromise([actor], now);
+      emit(raise('audit-log-cleared', host || actor || 'unknown', now, {
+        ip: link?.ip, user: actor || undefined, host, count: 1,
+        detail: `${by} cleared the Security log${where}${link ? `, ${fmtSpan(now - link.lastSeen)} after a suspected break-in on "${link.user}" from ${link.ip}` : ''}`,
+        evidence: 'event 1102: every Security event before this one is gone from this computer',
+      }));
+      return;
+    }
+    if (e.kind !== 'group-add') return;
+    const group = String(e.group || '').slice(0, 64);
+    const member = String(e.member || '').slice(0, 128);
+    if (!group || !member) return;
+    stats.groupAdds = (stats.groupAdds || 0) + 1;
+    const link = recentCompromise([member, actor], now);
+    const r = raise('privileged-group-add', `${host}|${group.toLowerCase()}`, now, { user: member, host, count: 1, detail: '', evidence: '' });
+    const a = r.alert;
+    a.members = [...new Set([...(a.members || []), member])].slice(-20);
+    a.count = a.members.length;
+    if (link) a.link = { user: link.user, ip: link.ip, ts: link.lastSeen };
+    if (a.link && !a.ip) a.ip = a.link.ip;
+    a.detail = `${by} added ${a.members.slice(0, 8).join(', ')}${a.members.length > 8 ? ', ...' : ''} to ${group}${where}${a.link ? `, ${fmtSpan(now - a.link.ts)} after a suspected break-in on "${a.link.user}" from ${a.link.ip}` : ''}`;
+    a.evidence = `event ${Number(e.eventId) || 'unknown'}, latest member ${member}${actor && actor.endsWith('$') ? ' (made by the computer account itself, which is also what Group Policy looks like)' : ''}`;
+    emit(r);
+  }
+
+  // The newest "Successful login after many failures" for one of these accounts, if it is recent enough.
+  function recentCompromise(users, now) {
+    const want = new Set(users.filter(Boolean));
+    if (!want.size) return null;
+    for (let i = alerts.length - 1; i >= 0; i--) {
+      const a = alerts[i];
+      if (a.rule === 'compromise-suspected' && want.has(a.user) && a.firstSeen <= now && now - a.lastSeen <= cfg.persistence.windowMs) return a;
+    }
+    return null;
   }
 
   // Kerberos tickets that can be cracked offline. No password is guessed against the server, so the

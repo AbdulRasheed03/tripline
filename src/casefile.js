@@ -21,7 +21,7 @@ export const CASE_FORMAT = 'tripline-case';
 export const CASE_VERSION = 1;
 export const CASE_LIMITS = { lineBytes: 16384, records: 50000 };
 
-const STAT_KEYS = ['events', 'auth', 'failures', 'successes', 'conns', 'http', 'lockouts', 'tickets', 'alerts', 'blockedAttempts'];
+const STAT_KEYS = ['events', 'auth', 'failures', 'successes', 'conns', 'http', 'lockouts', 'tickets', 'logClears', 'groupAdds', 'alerts', 'blockedAttempts'];
 const ALERT_TEXT = { key: 200, ip: 64, user: 128, host: 64, detail: 400, evidence: 400 };
 const SOURCE_NUMS = ['attempts', 'failures', 'successes', 'users', 'ports', 'requests', 'alerts'];
 

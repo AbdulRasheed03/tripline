@@ -16,6 +16,12 @@
 // Two Kerberos events become { type: 'ticket' } instead, because they are about stealing a ticket to crack offline:
 //   4769  Service ticket granted with RC4 or DES   -> { kind: 'tgs' }   (Kerberoasting, T1558.003)
 //   4768  TGT granted with PreAuthType 0           -> { kind: 'as' }    (AS-REP roasting, T1558.004)
+// Two more kinds are what an intruder does after getting in, and become { type: 'admin' }:
+//   1102  The audit log was cleared                       -> { kind: 'log-cleared' }  (T1070.001)
+//   4728, 4732, 4756  A member was added to a global, local or universal security group
+//                                                         -> { kind: 'group-add' }    (T1098.007)
+// Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
+// which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
 // A 4768 without pre-authentication is not a login: whoever asked never proved they knew the password.
 // AES tickets, computer accounts (FS01$), krbtgt renewals and failed requests are dropped, because a busy
 // domain controller writes thousands of those an hour and none of them can be cracked cheaply.
@@ -29,7 +35,8 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [4624, 4625, 4740, 4768, 4769, 4771, 4776];
+export const WINDOWS_EVENT_IDS = [1102, 4624, 4625, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776];
+const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
@@ -40,7 +47,33 @@ const POSITION = {
   4769: { TargetUserName: 0, ServiceName: 2, TicketEncryptionType: 5, IpAddress: 6, Status: 8 },
   4771: { TargetUserName: 0, Status: 4, IpAddress: 6 },
   4776: { TargetUserName: 1, Workstation: 2, Status: 3 },
+  1102: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2 },
 };
+const GROUP_POSITION = { MemberName: 0, MemberSid: 1, TargetUserName: 2, TargetDomainName: 3, TargetSid: 4, SubjectUserSid: 5, SubjectUserName: 6, SubjectDomainName: 7 };
+for (const id of GROUP_ADD_IDS) POSITION[id] = GROUP_POSITION;
+
+// Groups whose members can take over the computer or the domain.
+// Built-in: Administrators, Account Operators, Server Operators, Print Operators, Backup Operators.
+const PRIVILEGED_SIDS = new Set(['S-1-5-32-544', 'S-1-5-32-548', 'S-1-5-32-549', 'S-1-5-32-550', 'S-1-5-32-551']);
+// Domain: Domain Admins (512), Schema Admins (518), Enterprise Admins (519), Group Policy Creator Owners (520), Key Admins (526), Enterprise Key Admins (527).
+const PRIVILEGED_DOMAIN_RID = /^S-1-5-21-\d+-\d+-\d+-(512|518|519|520|526|527)$/i;
+// DnsAdmins has no fixed RID, so it is matched by name. So is every other group when the export lost the SID.
+const PRIVILEGED_NAMES = /^(administrators|domain admins|enterprise admins|schema admins|account operators|server operators|print operators|backup operators|group policy creator owners|key admins|enterprise key admins|dnsadmins)$/i;
+
+export function isPrivilegedGroup(name, sid) {
+  const s = String(sid ?? '').trim().toUpperCase();
+  return PRIVILEGED_SIDS.has(s) || PRIVILEGED_DOMAIN_RID.test(s) || PRIVILEGED_NAMES.test(String(name ?? '').trim());
+}
+
+// "CN=Lee\, J,OU=Staff,DC=corp,DC=example" -> "lee, j". Local groups log "-" as the name, so the SID is used instead.
+function memberName(dn, sid) {
+  const text = String(dn ?? '').trim();
+  const cn = /^CN=((?:\\.|[^,])*)/i.exec(text);
+  const name = cn ? cn[1].replace(/\\(.)/g, '$1').trim() : text === '-' ? '' : text;
+  if (name) return name.toLowerCase().slice(0, 128);
+  const s = String(sid ?? '').trim();
+  return s && s !== '-' ? s.slice(0, 128) : '';
+}
 
 // Kerberos result codes (RFC 4120) and NTLM NTSTATUS codes that mean "someone tried a password or a name".
 const KDC_OK = 0x0;
@@ -91,6 +124,8 @@ export function fromWindowsFields(id, ts, f) {
   const user = String(f.TargetUserName ?? '').trim().toLowerCase();
   const clean = user === '-' ? '' : user;
 
+  if (id === 1102 || GROUP_ADD_IDS.has(id)) return fromAdminChange(id, ts, f);
+
   if (id === 4740) {
     if (!clean) return null;
     return { type: 'lockout', ts, user: clean, host: String(f.TargetDomainName ?? '').trim().slice(0, 64), source: 'windows' };
@@ -108,6 +143,19 @@ export function fromWindowsFields(id, ts, f) {
   if (!clean || clean.endsWith('$') || clean === 'anonymous logon') return null;
   if (SERVICE_SIDS.has(String(f.TargetUserSid ?? '').trim()) || VIRTUAL_DOMAINS.test(String(f.TargetDomainName ?? '').trim())) return null;
   return { type: 'auth', ts, ip, user: clean, ok: true, knownUser: true, logonType, source: 'windows' };
+}
+
+// Who did it (the Subject) and on which computer. There is no address: the computer writes these about itself.
+function fromAdminChange(id, ts, f) {
+  const actor = String(f.SubjectUserName ?? '').trim().toLowerCase();
+  const base = { type: 'admin', ts, eventId: id, actor: actor === '-' ? '' : actor.slice(0, 128), host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows' };
+  if (id === 1102) return { ...base, kind: 'log-cleared' };
+  const group = String(f.TargetUserName ?? '').trim();
+  const groupSid = String(f.TargetSid ?? '').trim();
+  if (!isPrivilegedGroup(group, groupSid)) return null;
+  const member = memberName(f.MemberName, f.MemberSid);
+  if (!member) return null;
+  return { ...base, kind: 'group-add', group: (group || groupSid).slice(0, 64), member };
 }
 
 function fromDomainController(id, ts, user, f) {
@@ -150,6 +198,11 @@ export function parseWindowsXmlEvent(xml) {
   const time = /<TimeCreated\s+SystemTime\s*=\s*['"]([^'"]+)['"]/.exec(xml);
   const fields = {};
   for (const m of xml.matchAll(/<Data\s+Name\s*=\s*['"](\w+)['"]\s*(?:\/>|>([^<]*)<\/Data>)/g)) fields[m[1]] = unxml(m[2] ?? '');
+  // 1102 keeps its fields in <UserData><LogFileCleared><SubjectUserName>...</SubjectUserName>, not in <Data Name=...>.
+  const userData = /<UserData>([\s\S]*?)<\/UserData>/.exec(xml);
+  if (userData) for (const m of userData[1].matchAll(/<(Subject\w+)>([^<]*)<\/\1>/g)) fields[m[1]] ??= unxml(m[2]);
+  const computer = /<Computer>([^<]*)<\/Computer>/.exec(xml);
+  if (computer) fields.Computer = unxml(computer[1]);
   return fromWindowsFields(id[1], toTs(time?.[1]), fields);
 }
 
@@ -164,6 +217,7 @@ export function parseWindowsJsonEvent(o) {
     const v = p && typeof p === 'object' ? p.Value : p;
     fields[name] = v && typeof v === 'object' ? v.Value ?? '' : v; // a SID may serialize as { Value: 'S-1-5-18', ... }
   }
+  if (typeof o.MachineName === 'string') fields.Computer = o.MachineName; // there when MachineName was selected too
   return fromWindowsFields(o.Id, toTs(o.TimeCreated), fields);
 }
 

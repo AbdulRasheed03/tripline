@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.10.0 (2026-12-04)
+
+### Added
+* New rule **Windows Security log was cleared** (event 1102, T1070.001, critical). Intruders wipe the log to hide what they did, and admins almost never need to. The alert names the account and the computer.
+* New rule **Account added to a privileged group** (events 4728, 4732 and 4756, T1098.007, high). It covers Administrators, Domain Admins, Enterprise Admins, Schema Admins, the Backup, Account, Server and Print Operators, Group Policy Creator Owners, Key Admins and DnsAdmins. Groups are matched by SID, so a German "Administratoren" group is still caught, with the English name as a fallback. One alert per group per computer lists every new member.
+* Both rules link to the break-in. When the account that made the change, or the account added, raised **Successful login after many failures** within the last hour, the alert says how long after the break-in it happened and carries the attacker's address, so it shows up in the report's indicators.
+* The Windows reader now understands the `<UserData>` block that 1102 uses, the computer name from `<Computer>`, and `MachineName` in JSON exports.
+* `samples/persistence.xml`: an RDP brute force on `helpdesk` that ends in a login, a new local admin and a wiped Security log, plus a harmless group change and a user with one typo. CI replays it, and the case file test saves and reopens it.
+* 5 tests (83 in total), including false-positive guards for ordinary groups, a look-alike group name, a domain group whose RID only ends in 512, a break-in on a different account, a break-in more than an hour earlier, and hostile member and computer names that try to break the report.
+
 ## 1.9.0 (2026-12-03)
 
 ### Added

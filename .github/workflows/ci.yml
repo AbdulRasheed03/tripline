@@ -43,3 +43,8 @@ jobs:
           set +e
           node cli/tripline.mjs replay samples/dc-roasting.xml --no-color
           test $? -eq 2
+      - name: Replay the sample log of a break-in followed by persistence and a wiped Security log
+        run: |
+          set +e
+          node cli/tripline.mjs replay samples/persistence.xml --no-color
+          test $? -eq 2
