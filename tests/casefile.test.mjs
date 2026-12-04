@@ -34,7 +34,7 @@ const save = (r, source) => toCaseFile({ alerts: r.alerts, blocks: r.blocks, loc
   { source, savedAt: Date.UTC(2026, 11, 3), events: r.events.length, endedAt: r.events.at(-1).ts, stats: r.snap.stats });
 
 test('a saved case opens again with the same alerts, blocks, locks, report and firewall commands, for every sample', () => {
-  for (const [file, opts] of [['auth.log', { year: 2026 }], ['access.log'], ['security.xml'], ['dc-security.xml'], ['dc-roasting.xml']]) {
+  for (const [file, opts] of [['auth.log', { year: 2026 }], ['access.log'], ['security.xml'], ['dc-security.xml'], ['dc-roasting.xml'], ['persistence.xml']]) {
     const r = replay(file, opts);
     const c = parseCaseFile(save(r, `samples/${file}`));
     assert.ok(c, file);

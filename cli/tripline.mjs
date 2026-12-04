@@ -133,7 +133,7 @@ async function replay() {
     console.error(`Saved ${alerts.length} alert(s), ${blocks.length} block(s) and ${locks.length} account lock(s) to ${save}`);
   }
   const span = events.length ? fmtSpan(events.at(-1).ts - events[0].ts) : '0s';
-  const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout'], ['ticket', 'crackable Kerberos ticket']]
+  const kinds = [['auth', 'login'], ['http', 'web request'], ['conn', 'connection'], ['lockout', 'account lockout'], ['ticket', 'crackable Kerberos ticket'], ['admin', 'admin change']]
     .map(([t, label]) => [events.filter((e) => e.type === t).length, label]).filter(([n]) => n).map(([n, l]) => `${n} ${l}${n === 1 ? '' : 's'}`).join(', ');
   showResults({ file, events: events.length, alerts, blocks, snap, firewall, heading: `${kinds || '0 events'} over ${span}, ${alerts.length} alert(s)` });
 }
