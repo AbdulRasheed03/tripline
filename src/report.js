@@ -40,7 +40,9 @@ export function toMarkdown(snapshot, meta = {}) {
   if (s.conns) L.push(`| Decoy connections | ${s.conns} |`);
   if (s.lockouts) L.push(`| Windows account lockouts | ${s.lockouts} |`);
   if (s.tickets) L.push(`| Crackable Kerberos tickets issued | ${s.tickets} |`);
-  if (s.logClears) L.push(`| Security log cleared | ${s.logClears} time(s) |`);
+  if (s.logClears) L.push(`| Event log cleared | ${s.logClears} time(s) |`);
+  if (s.accountsCreated) L.push(`| User accounts created | ${s.accountsCreated} |`);
+  if (s.servicesInstalled) L.push(`| Services installed | ${s.servicesInstalled} |`);
   if (s.groupAdds) L.push(`| Members added to privileged groups | ${s.groupAdds} |`);
   L.push(`| Sources involved | ${new Set(alerts.map((a) => a.ip).filter(Boolean)).size} |`);
   L.push('');
@@ -111,9 +113,13 @@ export function describeEvent(e) {
   if (e.type === 'admin') {
     const by = e.actor || '?';
     const on = e.host ? ` on ${e.host}` : '';
-    return e.kind === 'log-cleared'
-      ? { kind: 'admin', text: `Windows Security log cleared by ${by}${on}` }
-      : { kind: 'admin', text: `Windows ${by} added ${e.member || '?'} to ${e.group || '?'}${on}` };
+    if (e.kind === 'log-cleared') return { kind: 'admin', text: `Windows ${e.log || 'Security'} log cleared by ${by}${on}` };
+    if (e.kind === 'account-created') return { kind: 'admin', text: `Windows ${by} created account ${e.user || '?'}${on}` };
+    if (e.kind === 'service-installed') {
+      const cmd = String(e.imagePath || '?');
+      return { kind: 'admin', text: `Windows service ${e.service || '?'} installed${e.actor ? ` by ${e.actor}` : ''}${on}: ${cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd}` };
+    }
+    return { kind: 'admin', text: `Windows ${by} added ${e.member || '?'} to ${e.group || '?'}${on}` };
   }
   if (e.type === 'ticket') {
     const enc = e.encryption || '?';

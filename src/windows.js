@@ -20,8 +20,14 @@
 //   1102  The audit log was cleared                       -> { kind: 'log-cleared' }  (T1070.001)
 //   4728, 4732, 4756  A member was added to a global, local or universal security group
 //                                                         -> { kind: 'group-add' }    (T1098.007)
+//   104   The System log (or another log) was cleared     -> { kind: 'log-cleared', log: 'System' }  (T1070.001)
+//   4720  A user account was created                      -> { kind: 'account-created' } (T1136)
+//   4697, 7045  A service was installed (Security log, System log)
+//                                                         -> { kind: 'service-installed' } (T1543.003, T1569.002)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
+// 7045 does not name the account that installed the service, only its SID in <Security UserID=...>. 4697 does,
+// when "Audit Security System Extension" is on, so a break-in link needs 4697.
 // A 4768 without pre-authentication is not a login: whoever asked never proved they knew the password.
 // AES tickets, computer accounts (FS01$), krbtgt renewals and failed requests are dropped, because a busy
 // domain controller writes thousands of those an hour and none of them can be cracked cheaply.
@@ -35,8 +41,9 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [1102, 4624, 4625, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776];
+export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045];
 const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
+const ADMIN_IDS = new Set([104, 1102, 4697, 4720, 7045, ...GROUP_ADD_IDS]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
@@ -48,6 +55,10 @@ const POSITION = {
   4771: { TargetUserName: 0, Status: 4, IpAddress: 6 },
   4776: { TargetUserName: 1, Workstation: 2, Status: 3 },
   1102: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2 },
+  104: { SubjectUserName: 0, SubjectDomainName: 1, Channel: 2 },
+  4720: { TargetUserName: 0, TargetDomainName: 1, TargetSid: 2, SubjectUserSid: 3, SubjectUserName: 4, SubjectDomainName: 5 },
+  4697: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, ServiceName: 4, ServiceFileName: 5, ServiceAccount: 8 },
+  7045: { ServiceName: 0, ImagePath: 1, AccountName: 4 },
 };
 const GROUP_POSITION = { MemberName: 0, MemberSid: 1, TargetUserName: 2, TargetDomainName: 3, TargetSid: 4, SubjectUserSid: 5, SubjectUserName: 6, SubjectDomainName: 7 };
 for (const id of GROUP_ADD_IDS) POSITION[id] = GROUP_POSITION;
@@ -124,7 +135,7 @@ export function fromWindowsFields(id, ts, f) {
   const user = String(f.TargetUserName ?? '').trim().toLowerCase();
   const clean = user === '-' ? '' : user;
 
-  if (id === 1102 || GROUP_ADD_IDS.has(id)) return fromAdminChange(id, ts, f);
+  if (ADMIN_IDS.has(id)) return fromAdminChange(id, ts, f);
 
   if (id === 4740) {
     if (!clean) return null;
@@ -149,7 +160,26 @@ export function fromWindowsFields(id, ts, f) {
 function fromAdminChange(id, ts, f) {
   const actor = String(f.SubjectUserName ?? '').trim().toLowerCase();
   const base = { type: 'admin', ts, eventId: id, actor: actor === '-' ? '' : actor.slice(0, 128), host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows' };
-  if (id === 1102) return { ...base, kind: 'log-cleared' };
+  if (id === 1102) return { ...base, kind: 'log-cleared', log: 'Security' };
+  if (id === 104) {
+    // Other programs also write event 104 to the System log. The Eventlog service's own 104 always names the log it cleared.
+    const log = String(f.Channel ?? '').trim().replace(/[^\w\- /]/g, '').slice(0, 64);
+    return log ? { ...base, kind: 'log-cleared', log } : null;
+  }
+  if (id === 4720) {
+    const user = String(f.TargetUserName ?? '').trim().toLowerCase().slice(0, 128);
+    if (!user || user === '-' || user.endsWith('$')) return null; // a computer account is not a person's login
+    // Local group changes (4732) name the member by SID only, so keep it to put the name back later.
+    const sid = String(f.TargetSid ?? '').trim();
+    return { ...base, kind: 'account-created', user, ...(/^S-1-[\d-]{1,120}$/i.test(sid) ? { sid: sid.toUpperCase() } : {}) };
+  }
+  if (id === 4697 || id === 7045) {
+    const service = String(f.ServiceName ?? '').trim().slice(0, 128);
+    const imagePath = String(f.ImagePath ?? f.ServiceFileName ?? '').trim().slice(0, 1024);
+    if (!service || !imagePath) return null;
+    const account = String(f.AccountName ?? f.ServiceAccount ?? '').trim().slice(0, 128);
+    return { ...base, kind: 'service-installed', service, imagePath, account };
+  }
   const group = String(f.TargetUserName ?? '').trim();
   const groupSid = String(f.TargetSid ?? '').trim();
   if (!isPrivilegedGroup(group, groupSid)) return null;
@@ -200,7 +230,8 @@ export function parseWindowsXmlEvent(xml) {
   for (const m of xml.matchAll(/<Data\s+Name\s*=\s*['"](\w+)['"]\s*(?:\/>|>([^<]*)<\/Data>)/g)) fields[m[1]] = unxml(m[2] ?? '');
   // 1102 keeps its fields in <UserData><LogFileCleared><SubjectUserName>...</SubjectUserName>, not in <Data Name=...>.
   const userData = /<UserData>([\s\S]*?)<\/UserData>/.exec(xml);
-  if (userData) for (const m of userData[1].matchAll(/<(Subject\w+)>([^<]*)<\/\1>/g)) fields[m[1]] ??= unxml(m[2]);
+  // 104 adds <Channel>System</Channel>, the log that was cleared.
+  if (userData) for (const m of userData[1].matchAll(/<(Subject\w+|Channel)>([^<]*)<\/\1>/g)) fields[m[1]] ??= unxml(m[2]);
   const computer = /<Computer>([^<]*)<\/Computer>/.exec(xml);
   if (computer) fields.Computer = unxml(computer[1]);
   return fromWindowsFields(id[1], toTs(time?.[1]), fields);

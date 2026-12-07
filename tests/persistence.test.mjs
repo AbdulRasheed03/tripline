@@ -48,7 +48,7 @@ test('the sample persistence.xml: break-in, then admin rights and a wiped log, a
   const md = toMarkdown(det.snapshot());
   assert.match(md, /\[T1070\.001\]\(https:\/\/attack\.mitre\.org\/techniques\/T1070\/001\/\)/);
   assert.match(md, /\[T1098\.007\]\(https:\/\/attack\.mitre\.org\/techniques\/T1098\/007\/\)/);
-  assert.match(md, /\| Security log cleared \| 1 time\(s\) \|/);
+  assert.match(md, /\| Event log cleared \| 1 time\(s\) \|/);
   assert.match(md, /\| Members added to privileged groups \| 1 \|/);
   assert.match(md, /```\n203\.0\.113\.70\n```/, 'the attacker is the only indicator');
 });
@@ -71,14 +71,14 @@ test('group changes from JSON: privileged groups by SID in any language, by name
   assert.deepEqual(events[0], { type: 'admin', ts: T0, eventId: 4732, actor: 'it-admin', host: 'FS02', source: 'windows', kind: 'group-add', group: 'Administratoren', member: 'x' });
   assert.equal(events[1].member, 'lee, j', 'an escaped comma in a distinguished name stays part of the name');
   assert.deepEqual(events.slice(2, 5).map((e) => [e.group, e.member]), [['Enterprise Admins', 'x'], ['Backup Operators', `${DOMAIN}-1600`], ['DnsAdmins', 'x']]);
-  assert.deepEqual(events[5], { type: 'admin', ts: T0 + 9, eventId: 1102, actor: 'helpdesk', host: 'FS02.corp.example', source: 'windows', kind: 'log-cleared' });
+  assert.deepEqual(events[5], { type: 'admin', ts: T0 + 9, eventId: 1102, actor: 'helpdesk', host: 'FS02.corp.example', source: 'windows', kind: 'log-cleared', log: 'Security' });
   assert.ok(isPrivilegedGroup('', 's-1-5-32-544'), 'SID case does not matter');
   assert.ok(!isPrivilegedGroup('Remote Desktop Users', 'S-1-5-32-555'));
 });
 
 test('1102 from XML reads the UserData block, and a 1102 with no account still raises the alert', () => {
   const xml = (user) => `<Event><System><EventID>1102</EventID><TimeCreated SystemTime='2026-12-04T02:00:00.0000000Z'/><Computer>DC01.corp.example</Computer></System><UserData><LogFileCleared xmlns='x'><SubjectUserSid>S-1-5-21-1</SubjectUserSid>${user}<SubjectDomainName>CORP</SubjectDomainName></LogFileCleared></UserData></Event>`;
-  assert.deepEqual(parseWindowsXmlEvent(xml('<SubjectUserName>Mallory</SubjectUserName>')), { type: 'admin', ts: T0, eventId: 1102, actor: 'mallory', host: 'DC01.corp.example', source: 'windows', kind: 'log-cleared' });
+  assert.deepEqual(parseWindowsXmlEvent(xml('<SubjectUserName>Mallory</SubjectUserName>')), { type: 'admin', ts: T0, eventId: 1102, actor: 'mallory', host: 'DC01.corp.example', source: 'windows', kind: 'log-cleared', log: 'Security' });
   const { alerts } = run([parseWindowsXmlEvent(xml(''))]);
   assert.deepEqual(alerts.map((a) => [a.rule, a.detail]), [['audit-log-cleared', 'an unknown account cleared the Security log on DC01.corp.example']]);
 });
