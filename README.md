@@ -42,7 +42,10 @@ From the Windows Security log (event IDs 4625, 4624 and 4740), every login rule 
 | Windows locked an account | Event 4740, with the failed logons Tripline saw for that account just before it | T1110 | Alert (Windows already locked it) |
 | Kerberoasting | One address gets RC4 or DES service tickets (4769) for 3 or more service accounts within 10 min. AES tickets, computer accounts and `krbtgt` renewals are ignored | T1558.003 | Block the address |
 | AS-REP roasting | Any ticket issued without pre-authentication (4768 with PreAuthType 0). One alert lists every account the address collected | T1558.004 | Block the address |
-| Security log cleared | Event 1102: someone wiped the Security log | T1070.001 | **Critical.** Alert, linked to the break-in when the same account was just guessed |
+| Event log cleared | Event 1102 (Security log) or 104 (System log and others). One alert per computer names every log that was wiped | T1070.001 | **Critical.** Alert, linked to the break-in when the same account was just guessed |
+| Service runs a command (PsExec style) | A new service (7045 or 4697) whose program is the PsExec helper, a random 8 letter program in the Windows folder (Impacket psexec), `%COMSPEC% /c` or `cmd /c` (Impacket smbexec), PowerShell or encoded PowerShell, `rundll32`, `mshta` and similar, a file on an admin share, or a program in a temp or user folder | T1569.002 | **Critical.** Alert, linked to the break-in when the account that installed it was just guessed |
+| New service installed | Any other new service (7045 or 4697). Both events for one install are one alert | T1543.003 | Alert (check it against a change ticket), linked to the break-in the same way |
+| New user account created | Event 4720. One alert per creator per computer, so an admin's joiner and an intruder's account never share one. When the new account then joins a privileged group, that alert says how many minutes old it is, and puts its name back where the local group event only had a SID | T1136 | Alert (check it against a joiner ticket), linked to the break-in when the creator was just guessed |
 | Account added to a privileged group | Events 4728, 4732, 4756 for Administrators, Domain Admins, Enterprise Admins, Schema Admins, Backup, Account, Server and Print Operators, Group Policy Creator Owners, Key Admins and DnsAdmins. Matched by SID, so it works on Windows in any language. One alert per group per computer lists every new member | T1098.007 | Alert (check it against a change ticket), linked to the break-in when the account that made the change or was added was just guessed |
 
 Every alert in the dashboard has a "why this matters and what to do" section written for the analyst on shift.
@@ -191,15 +194,25 @@ Get-WinEvent -FilterHashtable @{LogName='Security'; Id=1102,4624,4625,4728,4732,
 node cli/tripline.mjs replay security.xml
 ```
 
+New accounts, new services and wiped logs are spread over two logs. To catch them too, add 4697 and 4720 to the Security list, and export the System log as well. Put both in one file so the break-in and what came after it land in the same report:
+
+```powershell
+$ev  = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=1102,4624,4625,4697,4720,4728,4732,4740,4756} -MaxEvents 20000)
+$ev += @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=104,7045} -MaxEvents 2000 -ErrorAction SilentlyContinue)
+$ev | Sort-Object TimeCreated | ForEach-Object { $_.ToXml() } | Out-File -Encoding utf8 server.xml
+```
+
 Event Viewer's **Save All Events As... > XML** and `wevtutil qe Security /f:xml` work too, and so do UTF-16 files from Windows PowerShell 5.1.
 
 How the events are read:
 
 * **4625** (failed logon) becomes a failed login from `IpAddress`. SubStatus `0xC0000064` marks an account that does not exist, like "invalid user" in SSH.
 * **4624** (successful logon) becomes a success, so a brute force that ends in a logon raises the critical **Successful login after many failures** alert. Logons Windows makes for itself are dropped first: service, batch and system logon types, `SYSTEM` and the service accounts, machine accounts ending in `$`, `ANONYMOUS LOGON`, and the `DWM-` and `UMFD-` virtual accounts. Without this, a quiet server logs thousands of "successes" an hour.
-* **1102** (the audit log was cleared) raises the critical **Windows Security log was cleared**. Its fields live in a `<UserData>` block instead of `<EventData>`, and Tripline reads both. The alert names the account that did it and the computer.
+* **1102** (the audit log was cleared) raises the critical **A Windows event log was cleared**. Its fields live in a `<UserData>` block instead of `<EventData>`, and Tripline reads both. The alert names the account that did it and the computer. **104** in the System log does the same for the System log (or whichever log its `<Channel>` names). Drivers and other programs also write their own event 104, so a 104 that does not name a cleared log is ignored. An intruder who wipes both gets one alert that lists both.
+* **4720** (user account created) raises **New user account created**. Computer accounts ending in `$` are skipped. Tripline remembers the new account's SID, because a local group change (4732) names the member by SID only. So when the new account lands in Administrators, that alert shows its name and says "an account created 10s earlier".
+* **7045** (System log) and **4697** (Security log) both mean a service was installed. A service runs as SYSTEM and starts with the computer, so it is a favourite way to stay in, and PsExec, Impacket and similar tools create one just to run a single command. When the program path is really a command line (`%COMSPEC% /Q /c ...`, `cmd /c`, `powershell -enc`, `rundll32`, `mshta`), the PsExec helper (`PSEXESVC`), a random 8 letter program in the Windows folder, a file on an admin share or a program in a temp or user folder, Tripline raises the critical **Service created to run a command (PsExec style)**. Any other new service is a medium **New service installed**. When both events describe one install, they make one alert. Only 4697 names the account, so only 4697 can link the install to a break-in.
 * **4728**, **4732** and **4756** (member added to a global, local or universal security group) raise **Account added to a privileged group**, but only for groups that control the computer or the domain. Groups are matched by SID first (`S-1-5-32-544` is Administrators in every language, and Domain Admins always ends in `-512`), then by English name. A new starter added to `Finance Share` is not an alert. When the change is made by the computer account itself (`FS02$`), the evidence says so, because that is also what Group Policy looks like.
-* If either of these comes within an hour of a **Successful login after many failures** for the same account, the alert says how long after the break-in it happened and carries the attacker's address. That is the whole story in one report: guessed, logged in, made itself an admin, wiped the log.
+* If any of these comes within an hour of a **Successful login after many failures** for the same account, the alert says how long after the break-in it happened and carries the attacker's address. That is the whole story in one report: guessed, logged in, made itself an admin, wiped the log.
 * **4740** (account locked out) raises **Windows locked an account**. On a domain this event is written on the domain controller, and it names the caller computer instead of an address.
 * **4771** (Kerberos pre-authentication failed) with status `0x18` is a wrong password. **4768** (Kerberos ticket requested) with status `0x6` is a name that does not exist, which is how tools enumerate accounts, and status `0x0` is a success. Status `0x12` (account disabled or locked) counts as a failure in both, because an attacker who keeps going after a lockout is still guessing.
 * **4776** (NTLM credential validation) with `0xC000006A` (wrong password), `0xC0000064` (no such account), `0xC0000234` (locked) or `0xC0000072` (disabled) is a failure, and `0x0` is a success. This event has no address, only the computer name the client sent, so the source shows as `host:KALI`. Firewall export skips it, because a name is not an address.
@@ -215,6 +228,8 @@ The included [samples/security.xml](samples/security.xml) has an RDP brute force
 [samples/dc-roasting.xml](samples/dc-roasting.xml) has a Kerberoast by the domain user `lina` from 203.0.113.61 (RC4 tickets for four service accounts in five seconds) and AS-REP roasting of `legacy-scan` and `m.tan` from 198.51.100.40. The noise is a user with AES tickets, a print app that only speaks RC4 and renews its one ticket every three minutes, another old app, and a workstation's machine account. Only the two attackers are flagged.
 
 [samples/persistence.xml](samples/persistence.xml) is what comes after a break-in. 203.0.113.70 guesses the `helpdesk` password over RDP and logs in, adds `helpdesk` to Administrators, then clears the Security log. The noise is an admin adding a new starter to a file share group and a user with one typo. Tripline raises four alerts, all pointing at 203.0.113.70.
+
+[samples/backdoor.xml](samples/backdoor.xml) goes further, on a server called APP01. 198.51.100.23 guesses the `backup` password over SMB, runs PsExec (one install logged as both 4697 and 7045), creates `support01` and puts it in Administrators, runs an Impacket smbexec style command service, then clears the Security and System logs. The noise is an admin installing a backup agent and creating a new starter's account, a driver writing its own event 104, and a user with one typo. The admin's work raises two medium alerts to check against a ticket. Everything else points at 198.51.100.23, except the smbexec service: only the System log saw it, and 7045 does not say who installed it.
 
 ## How it works
 
@@ -254,7 +269,8 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 * **NTLM names a computer, not an address.** The workstation name in event 4776 is whatever the client chose to send, so an attacker can change it or leave it empty. Use it as a lead, and find the real address in DHCP, DNS or the 4624 on the target server.
 * **Kerberoasting one account stays under the threshold.** A careful attacker who asks for a single RC4 ticket looks like the legacy app that renews one ticket all day. Three services in ten minutes is the default; lower `kerberoast.services` to 1 if your domain has no RC4 at all, which is the real fix anyway.
 * **Access logs only show some of a request.** Tripline sees the URL, User-Agent and Referer. Log4Shell sent in another header (such as `X-Api-Version`) or Spring4Shell sent in a POST body never reaches the log, so it cannot be seen here. A web application firewall or the application's own log covers those.
-* **A wiped log only shows the wipe.** Event 1102 is the last thing written before the history disappears, so Tripline sees it only if the log was exported or forwarded before it was cleared, or after. Ship the Security log to another machine (Windows Event Forwarding or a SIEM) so the clear is not the end of the story. Clearing the System log (event 104) is not read yet.
+* **A wiped log only shows the wipe.** Event 1102 is the last thing written before the history disappears, so Tripline sees it only if the log was exported or forwarded before it was cleared, or after. Ship the Security log to another machine (Windows Event Forwarding or a SIEM) so the clear is not the end of the story. The same goes for the System log and event 104.
+* **New services and accounts are often legitimate, and a few attacks look normal.** Every new service and account is a medium alert for a person to check. Only a command line in the service, or the link to a recent break-in, makes one stand out. An attacker who uploads a normally named program to `C:\Program Files` and installs it as a service gets only the medium alert. And 7045 does not name who installed the service, so turn on "Audit Security System Extension" to get 4697, which does.
 * **Group changes are often legitimate.** Admins add people to Administrators every week. Tripline flags every change to a privileged group and leaves the decision to a person with the change calendar. Only the link to a recent break-in makes one stand out on its own.
 * **Blocking is application level.** Tripline refuses logins; it does not change the firewall. `replay --firewall` prints `nftables`, `ufw`, `fail2ban` or `iptables` commands, but a person has to run them, on purpose.
 
@@ -264,14 +280,14 @@ These are deliberate trade-offs, and they are worth knowing before trusting any 
 npm test
 ```
 
-83 tests cover each rule at and just below its threshold, Log4Shell hidden behind nine real obfuscation tricks and Spring4Shell (with articles about Log4j and harmless `${...}` text that must stay quiet), firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, a wiped Security log and privileged group changes found by SID on Windows in any language, with ordinary groups, look-alike group names and break-ins on other accounts that must stay quiet, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, case files that save and reopen every sample with the same report and firewall commands (and tampered ones that try to downgrade a severity, add a rule, smuggle a shell command or pollute an object prototype), the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
+88 tests cover each rule at and just below its threshold, Log4Shell hidden behind nine real obfuscation tricks and Spring4Shell (with articles about Log4j and harmless `${...}` text that must stay quiet), firewall export (every format, the dashboard button's modules being published with the demo, IPv6, loopback never blocked, hostile "addresses" that try to smuggle in a shell command), false positives (a real admin's typo, a web user who mistypes once, page views and blog posts with "login" in the URL, passwords like `Kopi2026#` and `O'Brien` that contain SQL characters, harmless URLs that look like attacks, an admin opening phpmyadmin), the SSH, web and Windows log formats (Kerberos and NTLM on a domain controller, Kerberoasting and AS-REP roasting with a legacy RC4 app and slow ticket requests that must stay quiet, a wiped Security log and privileged group changes found by SID on Windows in any language, with ordinary groups, look-alike group names and break-ins on other accounts that must stay quiet, PsExec, Impacket and encoded PowerShell hidden in new services, with real installer paths (svchost, Program Files, a folder called "PowerShell Universal", a driver) that must stay medium, a driver's own event 104 that is not a wiped log, and an admin's new starter who must never be tied to an attacker, with computer accounts, clock skew and expired passwords that must not count as guesses, XML, JSON from PowerShell 5.1 and 7, UTF-16 files, Windows noise that must not count as logons), Markdown injection into the incident report, case files that save and reopen every sample with the same report and firewall commands (and tampered ones that try to downgrade a severity, add a rule, smuggle a shell command or pollute an object prototype), the live feed text for every event type, and end-to-end runs against a live server: blocked mid-attack, cracked with blocking off, scans caught on the decoys, injection never logging in, passwords never leaking, path traversal refused, and the simulator refusing outside targets.
 
 ## Project layout
 
 ```
 src/engine.js      Detection rules, alerting, block and lock decisions (pure, no I/O)
 src/parsers.js     OpenSSH auth.log, nginx / Apache access log and JSON line parsing
-src/windows.js     Windows Security events 1102, 4624, 4625, 4728, 4732, 4740, 4756, 4768, 4769, 4771 and 4776 (XML or Get-WinEvent JSON)
+src/windows.js     Windows Security events 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771 and 4776, and System events 104 and 7045 (XML or Get-WinEvent JSON)
 src/report.js      Markdown incident report (pure, shared by CLI and dashboard)
 src/firewall.js    Block list to nftables / ufw / fail2ban / iptables commands (pure, prints only)
 src/casefile.js    Save alerts, blocks and locks as a JSON Lines case file, and read one back safely (pure)
@@ -287,13 +303,14 @@ samples/security.xml Example Windows Security log with three attackers and Windo
 samples/dc-security.xml Example domain controller log with Kerberos and NTLM attackers
 samples/dc-roasting.xml Example domain controller log with Kerberoasting and AS-REP roasting
 samples/persistence.xml Example server log: a break-in, a new local admin and a wiped Security log
+samples/backdoor.xml Example server log: a break-in, PsExec, a backdoor admin account and two wiped logs
 ```
 
 ## Roadmap
 
 * Golden and silver ticket hints (4769 for a service with no matching 4768 logon, odd ticket lifetimes)
 * Open a saved case file in the dashboard, and let the live lab save its alerts as it goes
-* New accounts (4720) and scheduled tasks or services created right after a break-in (4698, 7045), and the System log being cleared (104)
+* Scheduled tasks created right after a break-in (4698), with the same command line check as services
 
 ## Licence
 

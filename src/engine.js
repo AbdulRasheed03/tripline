@@ -9,10 +9,12 @@
 //   { type: 'http', ts, ip, method, path, status, ua?, referer? }  (web server access logs)
 //   { type: 'lockout', ts, user, host? }                       (Windows event 4740: the OS locked an account)
 //   { type: 'ticket', ts, ip, kind: 'tgs'|'as', user, service?, encryption }  (Kerberos 4769 RC4/DES, 4768 without pre-auth)
-//   { type: 'admin', ts, kind: 'log-cleared'|'group-add', actor, host?, group?, member?, eventId? }  (Windows 1102, 4728/4732/4756)
+//   { type: 'admin', ts, kind: 'log-cleared'|'group-add', actor, host?, group?, member?, log?, eventId? }  (Windows 1102, 104, 4728/4732/4756)
+//   { type: 'admin', ts, kind: 'account-created', actor, user, host? }                         (Windows 4720)
+//   { type: 'admin', ts, kind: 'service-installed', actor, service, imagePath, account?, host? } (Windows 7045, 4697)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.10.0';
+export const VERSION = '1.11.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -25,7 +27,7 @@ export const DEFAULTS = {
   webLogin: { posts: 10, windowMs: 60_000 },               // one IP posting to a login page again and again
   kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
   asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
-  persistence: { windowMs: 3_600_000 },                    // a log clear or group change this soon after a suspected compromise is tied to it
+  persistence: { windowMs: 3_600_000 },                    // a log clear, new account, new service or group change this soon after a suspected compromise is tied to it
   autoBlock: true,
   blockMs: 300_000,
   lockMs: 300_000,
@@ -119,14 +121,29 @@ export const RULES = {
     respond: 'Block the address, turn pre-authentication back on for every listed account, and reset their passwords. If a legacy system needs it, give that account a long random password.',
   },
   'audit-log-cleared': {
-    title: 'Windows Security log was cleared', severity: 'critical', mitre: 'T1070.001', tactic: 'Defense Evasion',
-    explain: 'Someone wiped the Security log (event 1102). Intruders do this to erase the record of what they did. Admins almost never need to, because the log rolls over on its own.',
+    title: 'A Windows event log was cleared', severity: 'critical', mitre: 'T1070.001', tactic: 'Defense Evasion',
+    explain: 'Someone wiped the Security log (event 1102) or the System log (event 104). Intruders do this to erase the record of what they did. Admins almost never need to, because the logs roll over on their own.',
     respond: 'Treat the computer as compromised. Find out who the account belongs to and whether they meant to do it. Pull the copy your log collector or SIEM already has, because the local history is gone.',
   },
   'privileged-group-add': {
     title: 'Account added to a privileged group', severity: 'high', mitre: 'T1098.007', tactic: 'Persistence',
     explain: 'An account was added to a group that controls the computer or the domain, such as Administrators or Domain Admins (event 4728, 4732 or 4756). Attackers do this to keep their access after a password reset. It is also a normal admin task, so check it against a change ticket.',
     respond: 'Ask the person who made the change whether it was planned. If nobody can explain it, remove the member, disable both accounts and look at everything they did since.',
+  },
+  'account-created': {
+    title: 'New user account created', severity: 'medium', mitre: 'T1136', tactic: 'Persistence',
+    explain: 'A new user account was created (event 4720). An intruder makes their own account so they can come back after the stolen password is changed. It is also everyday admin work, so check it against a joiner ticket.',
+    respond: 'Ask who created it and why. If nobody can explain it, disable it, and check whether it was added to a privileged group or used to log in.',
+  },
+  'service-installed': {
+    title: 'New service installed', severity: 'medium', mitre: 'T1543.003', tactic: 'Persistence',
+    explain: 'A new Windows service was installed (event 7045 or 4697). Services start with the computer and usually run as SYSTEM, so attackers use them to keep access. Software installs and updates create them too.',
+    respond: 'Check that the program path belongs to software someone meant to install. An unknown program, or one in a temporary or user folder, needs a closer look.',
+  },
+  'service-command-exec': {
+    title: 'Service created to run a command (PsExec style)', severity: 'critical', mitre: 'T1569.002', tactic: 'Execution',
+    explain: 'A new service runs a command line, not a normal program: a shell, encoded PowerShell, a script host, a file on an admin share, or the PsExec helper. This is how PsExec, Impacket and many attack tools run commands as SYSTEM on a computer they reached over the network (T1021.002). Real software almost never installs a service like this.',
+    respond: 'Treat the computer as compromised. Find the account and address that logged on just before (4624 type 3), disable that account, and check every other computer it reached the same way.',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -217,6 +234,26 @@ export function detectJavaExploit(fields) {
   return null;
 }
 
+// A service whose "program" is really a command line. Returns a short reason, or null for a normal program path.
+// PsExec installs PSEXESVC. Impacket psexec uploads a random 8 letter program to the Windows folder, and smbexec
+// runs "%COMSPEC% /Q /c echo ... > \\127.0.0.1\C$\__output". Many other tools use cmd /c or powershell -enc.
+const SERVICE_COMMANDS = [
+  [/\b(psexesvc|paexec\w*|remcomsvc|csexecsvc)\b/i, 'the PsExec helper service'],
+  [/\b(powershell|pwsh)(\.exe)?["']?\s(.*\s)?-(e|ec|en|enc|encodedcommand)\s/i, 'an encoded PowerShell command'],
+  [/%comspec%|\bcmd(\.exe)?["']?\s+(\/\w\s+)*\/[ck]\b/i, 'a command shell one-liner'],
+  // The program itself, not a folder that happens to be called "PowerShell Universal".
+  [/(^|["'\s\\/])(powershell|pwsh)(\.exe["']?(\s|$)|["']?\s+[-/])/i, 'PowerShell'],
+  [/\b(mshta|rundll32|regsvr32|certutil|bitsadmin|wscript|cscript)(\.exe)?\b/i, 'a Windows tool attackers use to run code'],
+  [/\\\\[^\\]+\\(admin|[a-z]|ipc)\$/i, 'a file on an admin share'],
+  [/%temp%|\\windows\\temp\\|\\users\\public\\|\\appdata\\/i, 'a program in a temporary or user folder'],
+  [/^"?(%systemroot%|[a-z]:\\windows)\\(?!(explorer|helppane)\.exe)[a-z]{8}\.exe"?$/i, 'a random 8 letter program in the Windows folder (Impacket psexec)'],
+];
+export function suspiciousServiceCommand(imagePath) {
+  const s = String(imagePath ?? '').slice(0, 1024);
+  for (const [re, reason] of SERVICE_COMMANDS) if (re.test(s)) return reason;
+  return null;
+}
+
 export function detectInjection(...fields) {
   for (const f of fields) {
     const s = String(f ?? '');
@@ -234,6 +271,7 @@ export function createDetector(options = {}) {
   const missesByIp = new Map();  // ip -> [{ ts, path }]  (404s)
   const loginPostsByIp = new Map(); // ip -> [{ ts, path, status }]  (POSTs to login pages)
   const weakTicketsByIp = new Map(); // ip -> [{ ts, service, user }]  (RC4 or DES service tickets)
+  const created = new Map();     // account -> { ts, host, actor }  (Windows 4720, so a group change can say the member is brand new)
   const blocked = new Map();     // ip -> { until, reason }
   const locked = new Map();      // user -> { until, reason }
   const open = new Map();        // dedupe key -> alert
@@ -270,6 +308,10 @@ export function createDetector(options = {}) {
     'kerberoasting': cfg.kerberoast.windowMs,
     'asrep-roasting': cfg.asrep.windowMs,
     'privileged-group-add': cfg.persistence.windowMs,
+    'account-created': cfg.persistence.windowMs,
+    'service-installed': cfg.persistence.windowMs,
+    'service-command-exec': cfg.persistence.windowMs,
+    'audit-log-cleared': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
   function raise(rule, key, now, fields) {
@@ -336,20 +378,81 @@ export function createDetector(options = {}) {
     const actor = String(e.actor || '').slice(0, 128);
     const by = actor ? `"${actor}"` : 'an unknown account';
     const where = host ? ` on ${host}` : '';
+    // Ties an alert to a break-in once. A later event (7045 after 4697, 104 after 1102) never removes the link.
+    const linkTo = (a, link) => {
+      if (link && !a.link) a.link = { user: link.user, ip: link.ip, ts: link.lastSeen };
+      if (a.link && !a.ip) a.ip = a.link.ip;
+      return a.link ? `, ${fmtSpan(now - a.link.ts)} after a suspected break-in on "${a.link.user}" from ${a.link.ip}` : '';
+    };
+
     if (e.kind === 'log-cleared') {
       stats.logClears = (stats.logClears || 0) + 1;
+      const log = String(e.log || 'Security').slice(0, 64);
+      const eventId = Number(e.eventId) || (log === 'Security' ? 1102 : 104);
       const link = recentCompromise([actor], now);
-      emit(raise('audit-log-cleared', host || actor || 'unknown', now, {
-        ip: link?.ip, user: actor || undefined, host, count: 1,
-        detail: `${by} cleared the Security log${where}${link ? `, ${fmtSpan(now - link.lastSeen)} after a suspected break-in on "${link.user}" from ${link.ip}` : ''}`,
-        evidence: 'event 1102: every Security event before this one is gone from this computer',
-      }));
+      const r = raise('audit-log-cleared', host || actor || 'unknown', now, { ...(link ? { ip: link.ip } : {}), user: actor || undefined, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.logs = [...(a.logs || []).filter((l) => l.log !== log), { log, eventId }].slice(-8);
+      a.count = a.logs.length;
+      const names = a.logs.map((l) => l.log);
+      a.detail = `${by} cleared the ${names.join(' and ')} log${names.length > 1 ? 's' : ''}${where}${linkTo(a, link)}`;
+      a.evidence = a.logs.length === 1
+        ? `event ${eventId}: every ${log} event before this one is gone from this computer`
+        : `events ${a.logs.map((l) => `${l.eventId} (${l.log})`).join(', ')}: the history in those logs is gone from this computer`;
+      emit(r);
+      return;
+    }
+
+    if (e.kind === 'account-created') {
+      const user = String(e.user || '').slice(0, 128);
+      if (!user) return;
+      stats.accountsCreated = (stats.accountsCreated || 0) + 1;
+      created.set(user, { ts: now, host, actor, user });
+      if (/^S-1-[\d-]+$/i.test(String(e.sid || ''))) created.set(String(e.sid).toUpperCase().slice(0, 128), { ts: now, host, actor, user });
+      const link = recentCompromise([actor], now);
+      // One alert per creator per computer, so an admin's joiner and an intruder's backdoor never share an alert.
+      const r = raise('account-created', `${host}|${actor}`, now, { ...(link ? { ip: link.ip } : {}), user, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.accounts = [...new Set([...(a.accounts || []), user])].slice(-20);
+      a.count = a.accounts.length;
+      a.detail = `${by} created ${a.accounts.length === 1 ? 'the account' : `${a.accounts.length} accounts:`} ${a.accounts.slice(0, 8).join(', ')}${a.accounts.length > 8 ? ', ...' : ''}${where}${linkTo(a, link)}`;
+      a.evidence = `event 4720, latest ${user}`;
+      emit(r);
+      return;
+    }
+
+    if (e.kind === 'service-installed') {
+      const service = String(e.service || '').slice(0, 128);
+      const imagePath = String(e.imagePath || '').slice(0, 1024);
+      if (!service || !imagePath) return;
+      const reason = suspiciousServiceCommand(imagePath);
+      const rule = reason ? 'service-command-exec' : 'service-installed';
+      // 4697 and 7045 describe the same install. Count it once, and let whichever names the account fill it in.
+      const key = `${host}|${service.toLowerCase()}`;
+      const prev = open.get(`${rule}|${key}`);
+      const repeat = prev && now - prev.lastSeen <= openFor(rule) && prev.imagePath === imagePath;
+      if (!repeat) stats.servicesInstalled = (stats.servicesInstalled || 0) + 1;
+      const link = recentCompromise([actor], now);
+      const r = raise(rule, key, now, { ...(link ? { ip: link.ip } : {}), host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.service = service;
+      a.imagePath = imagePath;
+      if (actor) a.user = actor;
+      const shownBy = a.user ? `"${a.user}"` : 'an unknown account';
+      const shown = imagePath.length > 160 ? imagePath.slice(0, 160) + '...' : imagePath;
+      a.detail = `${shownBy} installed the service "${service}"${where}${reason ? `, which runs ${reason}` : ''}${linkTo(a, link)}`;
+      a.evidence = `event ${Number(e.eventId) || 'unknown'}${e.account ? `, runs as ${String(e.account).slice(0, 64)}` : ''}, command: ${shown}`;
+      emit(r);
       return;
     }
     if (e.kind !== 'group-add') return;
     const group = String(e.group || '').slice(0, 64);
-    const member = String(e.member || '').slice(0, 128);
+    let member = String(e.member || '').slice(0, 128);
     if (!group || !member) return;
+    // A member Tripline saw being created (4720) within the hour. Local groups log only the SID, so this also puts the name back.
+    const fresh = created.get(member.toUpperCase().startsWith('S-1-') ? member.toUpperCase() : member);
+    const isFresh = fresh && fresh.ts <= now && now - fresh.ts <= cfg.persistence.windowMs && (!fresh.host || !host || fresh.host === host);
+    if (isFresh) member = fresh.user;
     stats.groupAdds = (stats.groupAdds || 0) + 1;
     const link = recentCompromise([member, actor], now);
     const r = raise('privileged-group-add', `${host}|${group.toLowerCase()}`, now, { user: member, host, count: 1, detail: '', evidence: '' });
@@ -359,7 +462,8 @@ export function createDetector(options = {}) {
     if (link) a.link = { user: link.user, ip: link.ip, ts: link.lastSeen };
     if (a.link && !a.ip) a.ip = a.link.ip;
     a.detail = `${by} added ${a.members.slice(0, 8).join(', ')}${a.members.length > 8 ? ', ...' : ''} to ${group}${where}${a.link ? `, ${fmtSpan(now - a.link.ts)} after a suspected break-in on "${a.link.user}" from ${a.link.ip}` : ''}`;
-    a.evidence = `event ${Number(e.eventId) || 'unknown'}, latest member ${member}${actor && actor.endsWith('$') ? ' (made by the computer account itself, which is also what Group Policy looks like)' : ''}`;
+    // A member who did not exist an hour ago, now an admin, is the classic backdoor account.
+    a.evidence = `event ${Number(e.eventId) || 'unknown'}, latest member ${member}${isFresh ? `, an account created ${fmtSpan(now - fresh.ts)} earlier` : ''}${actor && actor.endsWith('$') ? ' (made by the computer account itself, which is also what Group Policy looks like)' : ''}`;
     emit(r);
   }
 

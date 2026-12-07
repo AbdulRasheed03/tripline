@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.11.0 (2026-12-07)
+
+### Added
+* New rule **Service created to run a command (PsExec style)** (events 7045 and 4697, T1569.002, critical). It catches the PsExec helper service, Impacket psexec's random 8 letter program in the Windows folder, Impacket smbexec's `%COMSPEC% /Q /c` one-liners, `cmd /c`, PowerShell and encoded PowerShell, `rundll32`, `mshta` and other tools attackers use to run code, files on admin shares, and programs in temp or user folders.
+* New rule **New service installed** (T1543.003, medium) for every other new service. When 4697 and 7045 describe the same install, they make one alert and count once.
+* New rule **New user account created** (event 4720, T1136, medium). One alert per creator per computer, so an admin's joiner never shares an alert with an intruder's account. Computer accounts are skipped.
+* All three link to the break-in the same way the group and log rules do: when the account that made the change raised **Successful login after many failures** within the hour, the alert says how long after and carries the attacker's address.
+* **Account added to a privileged group** now says when the member is an account created within the hour ("an account created 10s earlier"). Local group events name the member by SID only, so Tripline uses the SID from the 4720 to show the name.
+* The System log being cleared (event 104) now raises the log-cleared alert. The rule is now called **A Windows event log was cleared**, and one alert per computer lists every log that was wiped. A 104 written by a driver or another program is ignored.
+* The incident report counts user accounts created and services installed.
+* `samples/backdoor.xml`: an SMB brute force on `backup` that ends in a logon, PsExec, a backdoor account in Administrators, an smbexec style service and two wiped logs, plus an admin's agent install and new starter, a driver's own event 104 and a user with one typo. CI replays it, and the case file test saves and reopens it.
+* The README shows how to export the Security and System logs into one file.
+* 5 tests (88 in total), including false-positive guards for ordinary service paths (svchost, Program Files, a folder called "PowerShell Universal", a driver), a break-in on another account or more than an hour earlier, a group change long after an account was made, and hostile service names and commands that try to break the report or the case file.
+
+### Changed
+* The report's "Security log cleared" line is now "Event log cleared", because it counts both logs.
+
 ## 1.10.0 (2026-12-04)
 
 ### Added
