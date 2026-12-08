@@ -12,9 +12,10 @@
 //   { type: 'admin', ts, kind: 'log-cleared'|'group-add', actor, host?, group?, member?, log?, eventId? }  (Windows 1102, 104, 4728/4732/4756)
 //   { type: 'admin', ts, kind: 'account-created', actor, user, host? }                         (Windows 4720)
 //   { type: 'admin', ts, kind: 'service-installed', actor, service, imagePath, account?, host? } (Windows 7045, 4697)
+//   { type: 'admin', ts, kind: 'task-created', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4698)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.11.0';
+export const VERSION = '1.12.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -27,7 +28,7 @@ export const DEFAULTS = {
   webLogin: { posts: 10, windowMs: 60_000 },               // one IP posting to a login page again and again
   kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
   asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
-  persistence: { windowMs: 3_600_000 },                    // a log clear, new account, new service or group change this soon after a suspected compromise is tied to it
+  persistence: { windowMs: 3_600_000 },                    // a log clear, new account, new service, new task or group change this soon after a suspected compromise is tied to it
   autoBlock: true,
   blockMs: 300_000,
   lockMs: 300_000,
@@ -145,6 +146,16 @@ export const RULES = {
     explain: 'A new service runs a command line, not a normal program: a shell, encoded PowerShell, a script host, a file on an admin share, or the PsExec helper. This is how PsExec, Impacket and many attack tools run commands as SYSTEM on a computer they reached over the network (T1021.002). Real software almost never installs a service like this.',
     respond: 'Treat the computer as compromised. Find the account and address that logged on just before (4624 type 3), disable that account, and check every other computer it reached the same way.',
   },
+  'task-created': {
+    title: 'New scheduled task created', severity: 'medium', mitre: 'T1053.005', tactic: 'Persistence',
+    explain: 'A new scheduled task was created (event 4698). Tasks can run a program at startup, at logon or every few minutes, often as SYSTEM, so attackers use them to come back. Software updaters and admins create them too.',
+    respond: 'Check that the program belongs to software someone meant to install, and that the account that made it should be making tasks on this computer.',
+  },
+  'task-command-exec': {
+    title: 'Scheduled task created to run a command (atexec style)', severity: 'critical', mitre: 'T1053.005', tactic: 'Execution',
+    explain: 'A new scheduled task runs a command line, not a normal program: a shell one-liner that writes its output to a file, encoded or downloading PowerShell, a Windows tool attackers use to run code, a file on an admin share or a program in a temporary folder. Impacket atexec and many intruders run commands this way, because a task runs as SYSTEM and can be deleted a second later.',
+    respond: 'Treat the computer as compromised. Look for event 4699 (task deleted) right after, find the account and address that logged on just before (4624 type 3), disable that account, and check every other computer it reached the same way.',
+  },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
     explain: 'Nothing legitimate runs on this port, so any connection is reconnaissance or a mistake.',
@@ -254,6 +265,23 @@ export function suspiciousServiceCommand(imagePath) {
   return null;
 }
 
+// The same idea for a scheduled task, tuned for what admins really schedule. A task that runs a script from
+// C:\Scripts, an updater in AppData (OneDrive, Teams) or "cmd /c backup.bat" is normal. Impacket atexec runs
+// "cmd.exe /C whoami > %windir%\Temp\abcd.tmp 2>&1", so a shell one-liner only counts with a redirect or a chain.
+const TASK_COMMANDS = [
+  [/\b(powershell|pwsh)(\.exe)?["']?\s(.*\s)?-(e|ec|en|enc|encodedcommand)\s/i, 'an encoded PowerShell command'],
+  [/\b(iex|invoke-expression|downloadstring|downloadfile|downloaddata|invoke-webrequest|iwr|invoke-restmethod|irm|start-bitstransfer|frombase64string)\b|net\.webclient|\s-w(indowstyle)?\s+h(idden)?\b/i, 'PowerShell that downloads or hides code'],
+  [/(%comspec%|\bcmd(\.exe)?["']?\s+(\/\w\s+)*\/[ck]\b).*([>|]|&&?|\^)/i, 'a command shell one-liner'],
+  [/\b(mshta|rundll32|regsvr32|certutil|bitsadmin|msbuild|installutil)(\.exe)?\b/i, 'a Windows tool attackers use to run code'],
+  [/\\\\[^\\]+\\(admin|[a-z]|ipc)\$/i, 'a file on an admin share'],
+  [/%te?mp%|%public%|\\windows\\temp\\|%(windir|systemroot)%\\temp\\|\\users\\public\\|\\appdata\\local\\temp\\/i, 'a program in a temporary folder'],
+];
+export function suspiciousTaskCommand(command) {
+  const s = String(command ?? '').slice(0, 1024);
+  for (const [re, reason] of TASK_COMMANDS) if (re.test(s)) return reason;
+  return null;
+}
+
 export function detectInjection(...fields) {
   for (const f of fields) {
     const s = String(f ?? '');
@@ -311,6 +339,8 @@ export function createDetector(options = {}) {
     'account-created': cfg.persistence.windowMs,
     'service-installed': cfg.persistence.windowMs,
     'service-command-exec': cfg.persistence.windowMs,
+    'task-created': cfg.persistence.windowMs,
+    'task-command-exec': cfg.persistence.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
@@ -442,6 +472,32 @@ export function createDetector(options = {}) {
       const shown = imagePath.length > 160 ? imagePath.slice(0, 160) + '...' : imagePath;
       a.detail = `${shownBy} installed the service "${service}"${where}${reason ? `, which runs ${reason}` : ''}${linkTo(a, link)}`;
       a.evidence = `event ${Number(e.eventId) || 'unknown'}${e.account ? `, runs as ${String(e.account).slice(0, 64)}` : ''}, command: ${shown}`;
+      emit(r);
+      return;
+    }
+    if (e.kind === 'task-created') {
+      const task = String(e.task || '').slice(0, 128);
+      if (!task) return;
+      const command = String(e.command || '').slice(0, 1024);
+      const reason = suspiciousTaskCommand(command);
+      const rule = reason ? 'task-command-exec' : 'task-created';
+      const key = `${host}|${task.toLowerCase()}`;
+      const prev = open.get(`${rule}|${key}`);
+      if (!(prev && now - prev.lastSeen <= openFor(rule) && prev.command === command)) stats.tasksCreated = (stats.tasksCreated || 0) + 1;
+      const link = recentCompromise([actor], now);
+      const r = raise(rule, key, now, { ...(link ? { ip: link.ip } : {}), user: actor || undefined, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.task = task;
+      a.command = command;
+      const runs = reason ? `, which runs ${reason}` : !command && e.com ? ', which runs a COM handler' : '';
+      // Task names can be long (\Microsoft\Windows\...\...). Shorten the name, not the link to the break-in, so the line fits a case file.
+      const tail = `"${where}${runs}${linkTo(a, link)}`;
+      const head = `${by} created the scheduled task "`;
+      const room = Math.max(24, 400 - head.length - tail.length);
+      a.detail = `${head}${task.length > room ? task.slice(0, room - 3) + '...' : task}${tail}`.slice(0, 400);
+      const runAs = String(e.runAs || '').slice(0, 64);
+      const shown = command.length > 160 ? command.slice(0, 160) + '...' : command;
+      a.evidence = `event 4698${runAs ? `, runs as ${runAs}` : ''}${e.hidden ? ', hidden' : ''}, command: ${shown || (e.com ? '(COM handler)' : '(none)')}`;
       emit(r);
       return;
     }

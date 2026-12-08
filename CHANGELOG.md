@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.12.0 (2026-12-08)
+
+### Added
+* New rule **Scheduled task created to run a command (atexec style)** (event 4698, T1053.005, critical). It catches Impacket atexec's `cmd.exe /C ... > %windir%\Temp\x.tmp 2>&1`, other shell one-liners that redirect or chain commands, encoded PowerShell, PowerShell that downloads code or hides its window (`IEX`, `DownloadString`, `iwr`, `-W Hidden`), `mshta`, `regsvr32`, `certutil`, `bitsadmin`, `rundll32`, `msbuild`, files on admin shares and programs in temp folders.
+* New rule **New scheduled task created** (T1053.005, medium) for every other new task.
+* Tripline reads the task definition XML inside 4698: every `<Exec>` action (up to four), who the task runs as (SYSTEM shown by name) and whether it is hidden. A task with a COM handler instead of a program is a medium alert that says so. Works from XML exports, where the definition is escaped twice, and from `Get-WinEvent` JSON.
+* Both rules link to the break-in the same way the service and account rules do: when the account that made the task raised **Successful login after many failures** within the hour, the alert says how long after and carries the attacker's address.
+* The incident report and case files count scheduled tasks created, and the live feed shows them.
+* `samples/schtasks.xml`: an RDP brute force on `deploy` that ends in a logon, an atexec style task and a hidden download cradle task named like a Microsoft one, plus an admin's backup and log rotation tasks, a OneDrive updater and a user with one typo. CI replays it, and the case file test saves and reopens it.
+* 5 tests (93 in total), including false-positive guards for an admin's PowerShell script with `-ExecutionPolicy Bypass`, `cmd /c` on a batch file, updaters in AppData and Program Files, a folder called "PowerShell Universal", a break-in on another account or more than an hour earlier, and hostile task names and commands that try to break the report or the case file.
+
+### Changed
+* The command check for tasks is its own list, not the service one. Admins schedule PowerShell and batch files every day, while a service that runs PowerShell is rare, so a plain script or `cmd /c backup.bat` stays medium for a task.
+
 ## 1.11.0 (2026-12-07)
 
 ### Added
