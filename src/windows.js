@@ -24,8 +24,11 @@
 //   4720  A user account was created                      -> { kind: 'account-created' } (T1136)
 //   4697, 7045  A service was installed (Security log, System log)
 //                                                         -> { kind: 'service-installed' } (T1543.003, T1569.002)
+//   4698  A scheduled task was created                    -> { kind: 'task-created' }  (T1053.005)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
+// 4698 carries the whole task definition as XML (TaskContent). Only what it runs (<Exec><Command> and <Arguments>),
+// who it runs as and whether it is hidden are kept. A task with no <Exec> (a COM handler) keeps an empty command.
 // 7045 does not name the account that installed the service, only its SID in <Security UserID=...>. 4697 does,
 // when "Audit Security System Extension" is on, so a break-in link needs 4697.
 // A 4768 without pre-authentication is not a login: whoever asked never proved they knew the password.
@@ -41,9 +44,9 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045];
+export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698];
 const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
-const ADMIN_IDS = new Set([104, 1102, 4697, 4720, 7045, ...GROUP_ADD_IDS]);
+const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4720, 7045, ...GROUP_ADD_IDS]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
@@ -59,6 +62,7 @@ const POSITION = {
   4720: { TargetUserName: 0, TargetDomainName: 1, TargetSid: 2, SubjectUserSid: 3, SubjectUserName: 4, SubjectDomainName: 5 },
   4697: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, ServiceName: 4, ServiceFileName: 5, ServiceAccount: 8 },
   7045: { ServiceName: 0, ImagePath: 1, AccountName: 4 },
+  4698: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4, TaskContent: 5 },
 };
 const GROUP_POSITION = { MemberName: 0, MemberSid: 1, TargetUserName: 2, TargetDomainName: 3, TargetSid: 4, SubjectUserSid: 5, SubjectUserName: 6, SubjectDomainName: 7 };
 for (const id of GROUP_ADD_IDS) POSITION[id] = GROUP_POSITION;
@@ -180,12 +184,39 @@ function fromAdminChange(id, ts, f) {
     const account = String(f.AccountName ?? f.ServiceAccount ?? '').trim().slice(0, 128);
     return { ...base, kind: 'service-installed', service, imagePath, account };
   }
+  if (id === 4698) {
+    const task = String(f.TaskName ?? '').trim().slice(0, 256);
+    if (!task || task === '-') return null;
+    return { ...base, kind: 'task-created', task, ...taskAction(f.TaskContent) };
+  }
   const group = String(f.TargetUserName ?? '').trim();
   const groupSid = String(f.TargetSid ?? '').trim();
   if (!isPrivilegedGroup(group, groupSid)) return null;
   const member = memberName(f.MemberName, f.MemberSid);
   if (!member) return null;
   return { ...base, kind: 'group-add', group: (group || groupSid).slice(0, 64), member };
+}
+
+// What a task runs, read from its XML definition. The definition is attacker text: it is only searched, never parsed as
+// markup, and every value is cut to size. Several <Exec> actions are joined with " ; " so each one gets checked.
+const SYSTEM_PRINCIPAL = /^(s-1-5-18|system|nt authority\\system|localsystem)$/i;
+export function taskAction(xml) {
+  const s = String(xml ?? '').slice(0, 32768);
+  const runs = [];
+  for (const m of s.matchAll(/<Exec\b[^>]*>([\s\S]*?)<\/Exec>/gi)) {
+    const command = /<Command>([^<]*)<\/Command>/i.exec(m[1]);
+    const args = /<Arguments>([^<]*)<\/Arguments>/i.exec(m[1]);
+    const line = [command?.[1], args?.[1]].map((v) => unxml(v ?? '').trim()).filter(Boolean).join(' ');
+    if (line) runs.push(line);
+    if (runs.length >= 4) break;
+  }
+  const runAs = unxml(/<UserId>([^<]*)<\/UserId>/i.exec(s)?.[1] ?? '').trim().slice(0, 128);
+  return {
+    command: runs.join(' ; ').slice(0, 1024),
+    runAs: SYSTEM_PRINCIPAL.test(runAs) ? 'SYSTEM' : runAs,
+    hidden: /<Hidden>\s*true\s*<\/Hidden>/i.test(s),
+    com: !runs.length && /<ComHandler\b/i.test(s),
+  };
 }
 
 function fromDomainController(id, ts, user, f) {

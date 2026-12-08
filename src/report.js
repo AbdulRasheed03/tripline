@@ -43,6 +43,7 @@ export function toMarkdown(snapshot, meta = {}) {
   if (s.logClears) L.push(`| Event log cleared | ${s.logClears} time(s) |`);
   if (s.accountsCreated) L.push(`| User accounts created | ${s.accountsCreated} |`);
   if (s.servicesInstalled) L.push(`| Services installed | ${s.servicesInstalled} |`);
+  if (s.tasksCreated) L.push(`| Scheduled tasks created | ${s.tasksCreated} |`);
   if (s.groupAdds) L.push(`| Members added to privileged groups | ${s.groupAdds} |`);
   L.push(`| Sources involved | ${new Set(alerts.map((a) => a.ip).filter(Boolean)).size} |`);
   L.push('');
@@ -118,6 +119,10 @@ export function describeEvent(e) {
     if (e.kind === 'service-installed') {
       const cmd = String(e.imagePath || '?');
       return { kind: 'admin', text: `Windows service ${e.service || '?'} installed${e.actor ? ` by ${e.actor}` : ''}${on}: ${cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd}` };
+    }
+    if (e.kind === 'task-created') {
+      const cmd = String(e.command || (e.com ? '(COM handler)' : '?'));
+      return { kind: 'admin', text: `Windows task ${e.task || '?'} created by ${by}${on}: ${cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd}` };
     }
     return { kind: 'admin', text: `Windows ${by} added ${e.member || '?'} to ${e.group || '?'}${on}` };
   }

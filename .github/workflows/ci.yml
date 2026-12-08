@@ -53,3 +53,8 @@ jobs:
           set +e
           node cli/tripline.mjs replay samples/backdoor.xml --no-color
           test $? -eq 2
+      - name: Replay the sample log of scheduled tasks after a break-in
+        run: |
+          set +e
+          node cli/tripline.mjs replay samples/schtasks.xml --no-color
+          test $? -eq 2
