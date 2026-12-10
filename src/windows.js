@@ -25,6 +25,7 @@
 //   4697, 7045  A service was installed (Security log, System log)
 //                                                         -> { kind: 'service-installed' } (T1543.003, T1569.002)
 //   4698  A scheduled task was created                    -> { kind: 'task-created' }  (T1053.005)
+//   4699  A scheduled task was deleted                    -> { kind: 'task-deleted' }  (T1070.009 when it follows its 4698 within minutes)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
 // 4698 carries the whole task definition as XML (TaskContent). Only what it runs (<Exec><Command> and <Arguments>),
@@ -44,9 +45,9 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698];
+export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698, 4699];
 const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
-const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4720, 7045, ...GROUP_ADD_IDS]);
+const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4699, 4720, 7045, ...GROUP_ADD_IDS]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
@@ -63,6 +64,7 @@ const POSITION = {
   4697: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, ServiceName: 4, ServiceFileName: 5, ServiceAccount: 8 },
   7045: { ServiceName: 0, ImagePath: 1, AccountName: 4 },
   4698: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4, TaskContent: 5 },
+  4699: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4 },
 };
 const GROUP_POSITION = { MemberName: 0, MemberSid: 1, TargetUserName: 2, TargetDomainName: 3, TargetSid: 4, SubjectUserSid: 5, SubjectUserName: 6, SubjectDomainName: 7 };
 for (const id of GROUP_ADD_IDS) POSITION[id] = GROUP_POSITION;
@@ -188,6 +190,11 @@ function fromAdminChange(id, ts, f) {
     const task = String(f.TaskName ?? '').trim().slice(0, 256);
     if (!task || task === '-') return null;
     return { ...base, kind: 'task-created', task, ...taskAction(f.TaskContent) };
+  }
+  if (id === 4699) {
+    // Only the name matters: the engine matches it to the 4698 that made the task. The definition it carries is not read.
+    const task = String(f.TaskName ?? '').trim().slice(0, 256);
+    return task && task !== '-' ? { ...base, kind: 'task-deleted', task } : null;
   }
   const group = String(f.TargetUserName ?? '').trim();
   const groupSid = String(f.TargetSid ?? '').trim();

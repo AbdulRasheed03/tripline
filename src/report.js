@@ -44,6 +44,7 @@ export function toMarkdown(snapshot, meta = {}) {
   if (s.accountsCreated) L.push(`| User accounts created | ${s.accountsCreated} |`);
   if (s.servicesInstalled) L.push(`| Services installed | ${s.servicesInstalled} |`);
   if (s.tasksCreated) L.push(`| Scheduled tasks created | ${s.tasksCreated} |`);
+  if (s.tasksDeleted) L.push(`| Scheduled tasks deleted | ${s.tasksDeleted} |`);
   if (s.groupAdds) L.push(`| Members added to privileged groups | ${s.groupAdds} |`);
   L.push(`| Sources involved | ${new Set(alerts.map((a) => a.ip).filter(Boolean)).size} |`);
   L.push('');
@@ -124,6 +125,7 @@ export function describeEvent(e) {
       const cmd = String(e.command || (e.com ? '(COM handler)' : '?'));
       return { kind: 'admin', text: `Windows task ${e.task || '?'} created by ${by}${on}: ${cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd}` };
     }
+    if (e.kind === 'task-deleted') return { kind: 'admin', text: `Windows task ${e.task || '?'} deleted by ${by}${on}` };
     return { kind: 'admin', text: `Windows ${by} added ${e.member || '?'} to ${e.group || '?'}${on}` };
   }
   if (e.type === 'ticket') {

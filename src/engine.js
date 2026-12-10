@@ -13,9 +13,10 @@
 //   { type: 'admin', ts, kind: 'account-created', actor, user, host? }                         (Windows 4720)
 //   { type: 'admin', ts, kind: 'service-installed', actor, service, imagePath, account?, host? } (Windows 7045, 4697)
 //   { type: 'admin', ts, kind: 'task-created', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4698)
+//   { type: 'admin', ts, kind: 'task-deleted', actor, task, host? }                            (Windows 4699)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.12.0';
+export const VERSION = '1.13.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -29,6 +30,7 @@ export const DEFAULTS = {
   kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
   asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
   persistence: { windowMs: 3_600_000 },                    // a log clear, new account, new service, new task or group change this soon after a suspected compromise is tied to it
+  taskLifetime: { maxMs: 600_000 },                        // a scheduled task deleted this soon after it was created was only there to run something once
   autoBlock: true,
   blockMs: 300_000,
   lockMs: 300_000,
@@ -155,6 +157,11 @@ export const RULES = {
     title: 'Scheduled task created to run a command (atexec style)', severity: 'critical', mitre: 'T1053.005', tactic: 'Execution',
     explain: 'A new scheduled task runs a command line, not a normal program: a shell one-liner that writes its output to a file, encoded or downloading PowerShell, a Windows tool attackers use to run code, a file on an admin share or a program in a temporary folder. Impacket atexec and many intruders run commands this way, because a task runs as SYSTEM and can be deleted a second later.',
     respond: 'Treat the computer as compromised. Look for event 4699 (task deleted) right after, find the account and address that logged on just before (4624 type 3), disable that account, and check every other computer it reached the same way.',
+  },
+  'task-short-lived': {
+    title: 'Scheduled task deleted right after it was created', severity: 'high', mitre: 'T1070.009', tactic: 'Defense Evasion',
+    explain: 'A scheduled task was deleted (event 4699) minutes or seconds after it was created (event 4698). Impacket atexec and many intruders make a task, let it run one command as SYSTEM, and delete it so nothing is left in Task Scheduler. Real software keeps its tasks. A few installers do make a one-time task, so check what it ran.',
+    respond: 'Read the command in the evidence: it ran at least once. Find the account and address that logged on just before (4624 type 3), look for the output file it wrote (atexec leaves one in the Windows Temp folder), and check other computers for the same pattern.',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -300,6 +307,7 @@ export function createDetector(options = {}) {
   const loginPostsByIp = new Map(); // ip -> [{ ts, path, status }]  (POSTs to login pages)
   const weakTicketsByIp = new Map(); // ip -> [{ ts, service, user }]  (RC4 or DES service tickets)
   const created = new Map();     // account -> { ts, host, actor }  (Windows 4720, so a group change can say the member is brand new)
+  const tasks = new Map();       // host|task -> { ts, actor, task, command, reason }  (Windows 4698, so a 4699 can say how long the task lived)
   const blocked = new Map();     // ip -> { until, reason }
   const locked = new Map();      // user -> { until, reason }
   const open = new Map();        // dedupe key -> alert
@@ -341,6 +349,7 @@ export function createDetector(options = {}) {
     'service-command-exec': cfg.persistence.windowMs,
     'task-created': cfg.persistence.windowMs,
     'task-command-exec': cfg.persistence.windowMs,
+    'task-short-lived': cfg.persistence.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
@@ -498,6 +507,35 @@ export function createDetector(options = {}) {
       const runAs = String(e.runAs || '').slice(0, 64);
       const shown = command.length > 160 ? command.slice(0, 160) + '...' : command;
       a.evidence = `event 4698${runAs ? `, runs as ${runAs}` : ''}${e.hidden ? ', hidden' : ''}, command: ${shown || (e.com ? '(COM handler)' : '(none)')}`;
+      // Remember the task so a 4699 can tell a run-once-and-vanish task from an old one being cleaned up.
+      tasks.delete(key);
+      tasks.set(key, { ts: now, actor, task, command, reason, com: !!e.com });
+      while (tasks.size > 5000) tasks.delete(tasks.keys().next().value);
+      emit(r);
+      return;
+    }
+    if (e.kind === 'task-deleted') {
+      const task = String(e.task || '').slice(0, 128);
+      if (!task) return;
+      stats.tasksDeleted = (stats.tasksDeleted || 0) + 1;
+      // Only a task Tripline saw being made on the same computer, a short while ago, counts. Deleting an old task is housekeeping.
+      const key = `${host}|${task.toLowerCase()}`;
+      const made = tasks.get(key);
+      if (!made || made.ts > now || now - made.ts > cfg.taskLifetime.maxMs) return;
+      tasks.delete(key);
+      const link = recentCompromise([actor, made.actor], now);
+      const r = raise('task-short-lived', key, now, { ...(link ? { ip: link.ip } : {}), user: actor || made.actor || undefined, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.task = task;
+      a.command = made.command;
+      const maker = made.actor && made.actor !== actor ? `"${made.actor}" created it` : 'it was created';
+      const ran = made.reason ? `, and it ran ${made.reason}` : '';
+      const tail = `"${where} ${fmtSpan(now - made.ts)} after ${maker}${linkTo(a, link)}${ran}`;
+      const head = `${by} deleted the scheduled task "`;
+      const room = Math.max(24, 400 - head.length - tail.length);
+      a.detail = `${head}${task.length > room ? task.slice(0, room - 3) + '...' : task}${tail}`.slice(0, 400);
+      const shown = made.command.length > 160 ? made.command.slice(0, 160) + '...' : made.command;
+      a.evidence = `events 4698 and 4699, lived ${fmtSpan(now - made.ts)}, command: ${shown || (made.com ? '(COM handler)' : '(none)')}`;
       emit(r);
       return;
     }
