@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.13.0 (2026-12-10)
+
+### Added
+* New rule **Scheduled task deleted right after it was created** (event 4699, T1070.009, high). Impacket atexec makes a task, runs one command as SYSTEM and deletes the task about a second later. Tripline matches the 4699 to the 4698 that made the task on the same computer, and alerts when the task lived less than 10 minutes (`taskLifetime.maxMs`).
+* The alert says how long the task lived, who made it and who deleted it, and repeats the command it ran, so the evidence survives even though the task is gone. It links to the break-in the same way the other Windows rules do, through the account that made the task or the one that deleted it.
+* Tasks deleted long after they were made, tasks on another computer with the same name, and tasks this log never saw being made are housekeeping and stay quiet. They are still counted.
+* The incident report and case files count scheduled tasks deleted, and the live feed shows them.
+* `samples/schtasks.xml` now has the atexec task deleted two seconds after it was made, and the admin deleting an old task that must stay quiet.
+* The README export commands include 4699.
+* 2 tests (95 in total), including false-positive guards for a deletion more than ten minutes later, a task with the same name on another computer, a task never seen being made, a deletion logged before the creation and a deletion forwarded twice, plus a hostile task name that tries to break the report or the case file.
+
 ## 1.12.0 (2026-12-08)
 
 ### Added
