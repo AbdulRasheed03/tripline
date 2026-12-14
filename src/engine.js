@@ -14,9 +14,10 @@
 //   { type: 'admin', ts, kind: 'service-installed', actor, service, imagePath, account?, host? } (Windows 7045, 4697)
 //   { type: 'admin', ts, kind: 'task-created', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4698)
 //   { type: 'admin', ts, kind: 'task-deleted', actor, task, host? }                            (Windows 4699)
+//   { type: 'admin', ts, kind: 'task-changed', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4702)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.13.0';
+export const VERSION = '1.14.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -162,6 +163,16 @@ export const RULES = {
     title: 'Scheduled task deleted right after it was created', severity: 'high', mitre: 'T1070.009', tactic: 'Defense Evasion',
     explain: 'A scheduled task was deleted (event 4699) minutes or seconds after it was created (event 4698). Impacket atexec and many intruders make a task, let it run one command as SYSTEM, and delete it so nothing is left in Task Scheduler. Real software keeps its tasks. A few installers do make a one-time task, so check what it ran.',
     respond: 'Read the command in the evidence: it ran at least once. Find the account and address that logged on just before (4624 type 3), look for the output file it wrote (atexec leaves one in the Windows Temp folder), and check other computers for the same pattern.',
+  },
+  'task-changed-command': {
+    title: 'Scheduled task changed to run a command', severity: 'critical', mitre: 'T1053.005', tactic: 'Persistence',
+    explain: 'An existing scheduled task was changed (event 4702) and now runs a command line: a shell one-liner, encoded or downloading PowerShell, a Windows tool attackers use to run code, a file on an admin share or a program in a temporary folder. Changing a task that is already there, often a Microsoft one, is quieter than making a new one, because nothing new appears in Task Scheduler.',
+    respond: 'Treat the computer as compromised. Put the task back the way it was (the evidence shows what it ran before, when Tripline saw it), find the account and address that logged on just before (4624 type 3), disable that account, and check other computers for the same task.',
+  },
+  'task-changed': {
+    title: 'Scheduled task changed to run a different command', severity: 'medium', mitre: 'T1053.005', tactic: 'Persistence',
+    explain: 'An existing scheduled task now runs a different command (event 4702), or was changed by an account that was just broken into. Pointing a trusted task at a new program lets an intruder come back as SYSTEM without making anything new. Updaters also change their own tasks when they move to a new folder.',
+    respond: 'Compare the old and new command in the evidence. Check that the new one belongs to software someone meant to update, and that the account that made the change should be editing tasks on this computer.',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -350,6 +361,8 @@ export function createDetector(options = {}) {
     'task-created': cfg.persistence.windowMs,
     'task-command-exec': cfg.persistence.windowMs,
     'task-short-lived': cfg.persistence.windowMs,
+    'task-changed-command': cfg.persistence.windowMs,
+    'task-changed': cfg.persistence.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
@@ -521,7 +534,8 @@ export function createDetector(options = {}) {
       // Only a task Tripline saw being made on the same computer, a short while ago, counts. Deleting an old task is housekeeping.
       const key = `${host}|${task.toLowerCase()}`;
       const made = tasks.get(key);
-      if (!made || made.ts > now || now - made.ts > cfg.taskLifetime.maxMs) return;
+      // ts is null for a task only seen being changed (4702): it was made before the log starts, so its age is unknown.
+      if (!made || made.ts == null || made.ts > now || now - made.ts > cfg.taskLifetime.maxMs) return;
       tasks.delete(key);
       const link = recentCompromise([actor, made.actor], now);
       const r = raise('task-short-lived', key, now, { ...(link ? { ip: link.ip } : {}), user: actor || made.actor || undefined, host, count: 1, detail: '', evidence: '' });
@@ -536,6 +550,40 @@ export function createDetector(options = {}) {
       a.detail = `${head}${task.length > room ? task.slice(0, room - 3) + '...' : task}${tail}`.slice(0, 400);
       const shown = made.command.length > 160 ? made.command.slice(0, 160) + '...' : made.command;
       a.evidence = `events 4698 and 4699, lived ${fmtSpan(now - made.ts)}, command: ${shown || (made.com ? '(COM handler)' : '(none)')}`;
+      emit(r);
+      return;
+    }
+    if (e.kind === 'task-changed') {
+      const task = String(e.task || '').slice(0, 128);
+      if (!task) return;
+      const command = String(e.command || '').slice(0, 1024);
+      const reason = suspiciousTaskCommand(command);
+      stats.tasksChanged = (stats.tasksChanged || 0) + 1;
+      const key = `${host}|${task.toLowerCase()}`;
+      const before = tasks.get(key);
+      // Remember the new program, and keep the creation time, so a later 4699 still measures the task's life from 4698.
+      tasks.delete(key);
+      tasks.set(key, { ts: before ? before.ts : null, actor: before ? before.actor : actor, task, command, reason, com: !!e.com });
+      while (tasks.size > 5000) tasks.delete(tasks.keys().next().value);
+      // Windows writes 4702 whenever a trigger or a setting changes. Same program as before: nothing new runs.
+      if (before && before.command === command) return;
+      const link = recentCompromise([actor], now);
+      // A task Tripline never saw before that runs a normal program is an updater refreshing itself, unless a guessed account did it.
+      const rule = reason ? 'task-changed-command' : before || link ? 'task-changed' : null;
+      if (!rule || (!command && !e.com)) return;
+      const r = raise(rule, key, now, { ...(link ? { ip: link.ip } : {}), user: actor || undefined, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.task = task;
+      a.command = command;
+      const runs = reason ? `, which now runs ${reason}` : before ? ', which now runs a different command' : !command && e.com ? ', which now runs a COM handler' : '';
+      const tail = `"${where}${runs}${linkTo(a, link)}`;
+      const head = `${by} changed the scheduled task "`;
+      const room = Math.max(24, 400 - head.length - tail.length);
+      a.detail = `${head}${task.length > room ? task.slice(0, room - 3) + '...' : task}${tail}`.slice(0, 400);
+      const runAs = String(e.runAs || '').slice(0, 64);
+      const cut = (s, n) => (s.length > n ? s.slice(0, n) + '...' : s);
+      const was = before ? `, was: ${cut(before.command, 100) || (before.com ? '(COM handler)' : '(none)')}` : '';
+      a.evidence = `event 4702${runAs ? `, runs as ${runAs}` : ''}${e.hidden ? ', hidden' : ''}, command: ${cut(command, 160) || (e.com ? '(COM handler)' : '(none)')}${was}`.slice(0, 400);
       emit(r);
       return;
     }

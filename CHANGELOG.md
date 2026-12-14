@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.14.0 (2026-12-14)
+
+### Added
+* New rule **Scheduled task changed to run a command** (event 4702, T1053.005, critical). An intruder can rewrite a task that is already there, often a built-in Microsoft one, instead of making a new one. Nothing new shows up in Task Scheduler, and there is no 4698 to catch. Tripline reads the new definition (`TaskContentNew`) the same way as a 4698 and checks it with the same command list: shell one-liners, encoded or downloading PowerShell, `mshta`, `certutil` and similar, admin shares and temp folders.
+* New rule **Scheduled task changed to run a different command** (T1053.005, medium). It fires when a task Tripline saw before now runs something else, or when any task is changed by an account that was just guessed. The evidence shows the old and new command side by side.
+* Windows writes 4702 every time a trigger or a setting changes, so a 4702 with the same command as before is only counted. An updater refreshing a task this log never saw, with a normal program, is also only counted.
+* Both rules link to the break-in the same way the other Windows rules do.
+* A change keeps the task's creation time, so a task made, changed and deleted within minutes still raises **Scheduled task deleted right after it was created**, and that alert repeats the newest command. A task first seen in a 4702 was made before the log starts, so deleting it is never called short lived.
+* The incident report and case files count scheduled tasks changed, and the live feed shows them.
+* `samples/taskchange.xml`: an SMB brute force on `svc-sql` that ends in a logon, then the built-in `ScheduledDefrag` task rewritten to run hidden, encoded PowerShell as SYSTEM. The noise is an admin who moves a task's start time and later points it at a new script, the Google updater refreshing its own task, and a user with one typo. CI replays it, and the case file test saves and reopens it.
+* The README export commands include 4702.
+* 6 tests (101 in total), including false-positive guards for trigger changes, an atexec task whose trigger changes (no second critical), updaters in Program Files and AppData, an admin's PowerShell script with `-ExecutionPolicy Bypass`, a task with the same name on another computer, a break-in on another account or more than an hour earlier, and a hostile task name and command that try to break the report or the case file.
+
 ## 1.13.0 (2026-12-10)
 
 ### Added
