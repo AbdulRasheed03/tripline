@@ -26,9 +26,10 @@
 //                                                         -> { kind: 'service-installed' } (T1543.003, T1569.002)
 //   4698  A scheduled task was created                    -> { kind: 'task-created' }  (T1053.005)
 //   4699  A scheduled task was deleted                    -> { kind: 'task-deleted' }  (T1070.009 when it follows its 4698 within minutes)
+//   4702  A scheduled task was updated                    -> { kind: 'task-changed' }  (T1053.005 when it now runs a command or a new program)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
-// 4698 carries the whole task definition as XML (TaskContent). Only what it runs (<Exec><Command> and <Arguments>),
+// 4698 carries the whole task definition as XML (TaskContent), and 4702 the new one (TaskContentNew). Only what it runs (<Exec><Command> and <Arguments>),
 // who it runs as and whether it is hidden are kept. A task with no <Exec> (a COM handler) keeps an empty command.
 // 7045 does not name the account that installed the service, only its SID in <Security UserID=...>. 4697 does,
 // when "Audit Security System Extension" is on, so a break-in link needs 4697.
@@ -45,9 +46,9 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698, 4699];
+export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698, 4699, 4702];
 const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
-const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4699, 4720, 7045, ...GROUP_ADD_IDS]);
+const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4699, 4702, 4720, 7045, ...GROUP_ADD_IDS]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
@@ -65,6 +66,7 @@ const POSITION = {
   7045: { ServiceName: 0, ImagePath: 1, AccountName: 4 },
   4698: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4, TaskContent: 5 },
   4699: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4 },
+  4702: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TaskName: 4, TaskContentNew: 5 },
 };
 const GROUP_POSITION = { MemberName: 0, MemberSid: 1, TargetUserName: 2, TargetDomainName: 3, TargetSid: 4, SubjectUserSid: 5, SubjectUserName: 6, SubjectDomainName: 7 };
 for (const id of GROUP_ADD_IDS) POSITION[id] = GROUP_POSITION;
@@ -195,6 +197,12 @@ function fromAdminChange(id, ts, f) {
     // Only the name matters: the engine matches it to the 4698 that made the task. The definition it carries is not read.
     const task = String(f.TaskName ?? '').trim().slice(0, 256);
     return task && task !== '-' ? { ...base, kind: 'task-deleted', task } : null;
+  }
+  if (id === 4702) {
+    // Only the new definition is logged. The engine compares it with what the task ran before, when it saw that.
+    const task = String(f.TaskName ?? '').trim().slice(0, 256);
+    if (!task || task === '-') return null;
+    return { ...base, kind: 'task-changed', task, ...taskAction(f.TaskContentNew) };
   }
   const group = String(f.TargetUserName ?? '').trim();
   const groupSid = String(f.TargetSid ?? '').trim();
