@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.15.0 (2026-12-15)
+
+### Added
+* **Open a saved case file in the dashboard.** A new **Case files** box has an **Open case file** button. The case shows in place of the lab: its alerts (with the date, since a case can span days), its totals and the sources that raised alerts, under a banner that says where the case came from. The incident report and firewall buttons then use the case, so they match `replay case.jsonl --md` and `--firewall`. **Back to the lab** returns to the live view.
+* **Save case file (.jsonl)** saves what the live lab or the browser demo has found so far, in the same format as `replay --save`, so it opens again on the dashboard or with `replay`. It keeps the blocks and locks that are still active.
+* This works on the GitHub Pages demo too: the file is read in the browser and never uploaded.
+* New pure helpers in `src/casefile.js`: `openCase` (never throws, and gives a plain message for a file that is not a case or is over 20 MB), `snapshotToCaseFile` and `caseHeading`. The CLI now uses `caseHeading` too, so both say the same thing about a case.
+* The Pages workflow copies `src/casefile.js`.
+* 5 tests (106 in total): a case saved by the CLI opens with the same report, firewall commands and heading; a lab snapshot saved from the dashboard opens again with its alerts, blocks, locks and totals; false-positive guards so that logs, JSON event lines, a file that only mentions the format, empty, binary and oversized files are refused with a plain message; a tampered case with a hostile source name, a fake severity and an HTML title that cannot reach a firewall command, the report or the page; and a check that the page never builds HTML from file text.
+
+### Security
+* A case file picked in the browser is untrusted input, like one opened on the command line. It goes through the same checks, every value is shown with `textContent`, and rule text always comes from Tripline's own rule table.
+
 ## 1.14.0 (2026-12-14)
 
 ### Added

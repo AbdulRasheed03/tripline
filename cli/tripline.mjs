@@ -16,7 +16,7 @@ import { parseLine, parseLog, decodeText } from '../src/parsers.js';
 import { looksLikeFlattenedWinEvent } from '../src/windows.js';
 import { toMarkdown } from '../src/report.js';
 import { toFirewall, FIREWALL_FORMATS } from '../src/firewall.js';
-import { toCaseFile, parseCaseFile, caseSnapshot } from '../src/casefile.js';
+import { toCaseFile, parseCaseFile, caseSnapshot, caseHeading } from '../src/casefile.js';
 import { createLab } from '../server/lab.mjs';
 import { runScenario, SCENARIOS } from '../server/attacks.mjs';
 
@@ -101,10 +101,9 @@ async function replay() {
     if (save) { console.error(`${file} is already a case file. Use --save when replaying a log.`); process.exit(1); }
     if (saved.newer) console.error(paint.medium(`${file} was saved by a newer Tripline (case format ${saved.meta.version}). Some details may be missing.`));
     if (saved.skipped) console.error(paint.medium(`Skipped ${saved.skipped} line(s) of ${file} that are not valid case records.`));
-    const when = saved.meta.savedAt ? `, saved ${new Date(saved.meta.savedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
     return showResults({
       file, events: saved.meta.events, alerts: saved.alerts, blocks: saved.blocks, snap: caseSnapshot(saved), firewall,
-      heading: `case file from ${saved.meta.source || 'an unnamed log'}${when}: ${saved.meta.events} events, ${saved.alerts.length} alert(s)`,
+      heading: caseHeading(saved),
     });
   }
 

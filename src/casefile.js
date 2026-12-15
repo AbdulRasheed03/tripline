@@ -143,3 +143,32 @@ export function caseSnapshot(c) {
     locked: c.locks.filter(active).map(({ user, until, reason }) => ({ user, until, reason })),
   };
 }
+
+// One line that says what a case is. The CLI prints it, and the dashboard shows it above an opened case.
+export function caseHeading(c) {
+  const when = c.meta.savedAt ? `, saved ${new Date(c.meta.savedAt).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '';
+  return `case file from ${c.meta.source || 'an unnamed log'}${when}: ${c.meta.events} events, ${c.alerts.length} alert(s)`;
+}
+
+// The dashboard reads a file the visitor picked, so it gets one call that never throws:
+// either everything it needs to show the case, or a plain sentence saying why it cannot.
+export const CASE_OPEN_MAX_CHARS = 20 * 1024 * 1024;
+export function openCase(textIn, name = 'This file') {
+  const label = String(name).slice(0, 120);
+  const t = String(textIn ?? '');
+  if (t.length > CASE_OPEN_MAX_CHARS) return { ok: false, error: `${label} is larger than 20 MB, which is too big for a case file.` };
+  const c = parseCaseFile(t);
+  if (!c) return { ok: false, error: `${label} is not a Tripline case file. Make one with "replay <log> --save case.jsonl", or with "Save case file" on this page.` };
+  const notes = [];
+  if (c.newer) notes.push(`It was saved by a newer Tripline (case format ${c.meta.version}), so some details may be missing.`);
+  if (c.skipped) notes.push(`Skipped ${c.skipped} line(s) that are not valid case records.`);
+  return { ok: true, case: c, snapshot: caseSnapshot(c), blocks: c.blocks, heading: caseHeading(c), notes };
+}
+
+// The dashboard's "Save case file": the same format as replay --save, built from a live or demo snapshot.
+// A snapshot only holds blocks and locks that are still active, so those are the ones saved.
+export function snapshotToCaseFile(snap, meta = {}) {
+  return toCaseFile({
+    alerts: snap.alerts || [], blocks: snap.blocked || [], locks: snap.locked || [], attackers: snap.attackers || [],
+  }, { ...meta, stats: snap.stats, events: meta.events ?? snap.stats?.events });
+}
