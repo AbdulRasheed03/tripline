@@ -67,10 +67,28 @@
           </div>
         </section>
 
+        <section class="cases">
+          <h2 class="label">Case files</h2>
+          <p class="note">Save what the lab found, or open a case saved here or with <code>replay --save</code>. The file is read in your browser and never uploaded.</p>
+          <div class="case-actions">
+            <button class="btn small" type="button" id="save-case">Save case file (.jsonl)</button>
+            <button class="btn small" type="button" id="open-case">Open case file</button>
+            <input type="file" id="case-file" accept=".jsonl,.json,.txt,application/json,text/plain" hidden>
+          </div>
+          <p id="case-msg" class="note case-msg" role="status" aria-live="polite"></p>
+        </section>
+
         <section class="howto" id="howto"></section>
       </aside>
 
       <div class="monitor">
+        <section id="case-banner" class="case-banner" hidden aria-labelledby="case-heading" tabindex="-1">
+          <p class="case-title"><span class="pill">Case file</span> <b id="case-heading"></b></p>
+          <p id="case-notes" class="note"></p>
+          <p class="note">Alerts, totals and sources below come from this case. The report and firewall buttons use it too. The lab keeps running underneath.</p>
+          <button class="btn small" type="button" id="close-case">Back to the lab</button>
+        </section>
+
         <section class="counters" aria-label="Totals">
           <div><span class="n" id="c-attempts">0</span><span class="k">login attempts</span></div>
           <div><span class="n" id="c-failed">0</span><span class="k">failed</span></div>
@@ -78,7 +96,7 @@
           <div><span class="n" id="c-blocked">0</span><span class="k">turned away</span></div>
         </section>
 
-        <section class="chart-wrap">
+        <section class="chart-wrap live-only">
           <h2 class="label">Attempts per second, last 60 seconds</h2>
           <div id="chart" class="chart" role="img" aria-label="Attempts per second"></div>
           <p class="legend"><span class="sw ok"></span>success <span class="sw fail"></span>failed <span class="sw blk"></span>blocked <span class="sw conn"></span>decoy port</p>
@@ -94,7 +112,7 @@
             <h2 class="label">Sources</h2>
             <div class="table-wrap"><table id="attackers"><thead><tr><th>Address</th><th>Tries</th><th>Failed</th><th>Accounts</th><th>Status</th></tr></thead><tbody></tbody></table></div>
           </section>
-          <section>
+          <section class="live-only">
             <h2 class="label">Live feed</h2>
             <ol id="feed" class="feed"></ol>
           </section>

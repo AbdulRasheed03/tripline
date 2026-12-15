@@ -179,3 +179,15 @@ body.flash .masthead { animation: flash 900ms ease-out; }
 .fw { display: inline-flex; align-items: stretch; }
 .fw .btn { border-left: 0; }
 .select { font: 600 12px/1 var(--sans); color: var(--ink); background: var(--paper); border: 1px solid var(--ink); border-radius: 0; padding: 0 8px; cursor: pointer; }
+
+/* Case files: open a saved case in place of the lab's own findings */
+.case-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.case-msg { min-height: 1.4em; margin: 8px 0 0; }
+.case-msg.err { color: var(--critical); }
+.case-banner { padding: 14px 16px; background: var(--card); border: 1px solid var(--ink); border-left: 6px solid var(--mark); }
+.case-banner p { margin: 0 0 8px; }
+.case-banner:focus { outline: none; }
+.case-banner:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.case-title b { font: 700 17px/1.3 var(--serif); word-break: break-word; }
+body.case-open .live-only { display: none; }
+body.case-open .split { grid-template-columns: minmax(0, 1fr); }

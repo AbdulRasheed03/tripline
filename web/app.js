@@ -5,6 +5,7 @@
 import { SEVERITY_RANK } from './src/engine.js';
 import { toMarkdown, describeEvent } from './src/report.js';
 import { toFirewall } from './src/firewall.js';
+import { openCase, snapshotToCaseFile } from './src/casefile.js';
 
 const $ = (s) => document.querySelector(s);
 const SCENARIO_LABELS = {
@@ -26,10 +27,13 @@ function el(tag, props = {}, ...kids) {
 }
 
 const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+// A saved case can span days, so its alerts show the date as well.
+const when = (ts) => (state.case ? new Date(ts).toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : time(ts));
 const mitreUrl = (id) => `https://attack.mitre.org/techniques/${id.replace('.', '/')}/`;
 
 // ---------- state ----------
-const state = { mode: null, hello: null, alerts: new Map(), stats: {}, snapshot: null };
+// state.case is an opened case file. While it is set, the alerts, totals and sources show the case, not the lab.
+const state = { mode: null, hello: null, alerts: new Map(), stats: {}, snapshot: null, case: null };
 const buckets = new Map(); // second -> { ok, fail, blk, conn }
 let lab = null;            // demo lab, or null in live mode
 
@@ -109,7 +113,7 @@ function renderHowto() {
 }
 
 function renderCounters() {
-  const s = state.stats;
+  const s = state.case ? state.case.snapshot.stats : state.stats;
   $('#c-attempts').textContent = (s.auth || 0) + (s.blockedAttempts || 0);
   $('#c-failed').textContent = s.failures || 0;
   $('#c-alerts').textContent = s.alerts || 0;
@@ -117,16 +121,16 @@ function renderCounters() {
 }
 
 function renderAlerts() {
-  const list = [...state.alerts.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+  const list = [...(state.case ? state.case.snapshot.alerts : state.alerts.values())].sort((a, b) => b.lastSeen - a.lastSeen);
   $('#alert-count').textContent = list.length ? `(${list.length})` : '';
   const ol = $('#alerts');
-  if (!list.length) { ol.replaceChildren(el('li', { class: 'empty', text: 'Quiet so far. Try a few wrong passwords.' })); return; }
+  if (!list.length) { ol.replaceChildren(el('li', { class: 'empty', text: state.case ? 'This case has no alerts.' : 'Quiet so far. Try a few wrong passwords.' })); return; }
   ol.replaceChildren(...list.map((a) => el('li', { class: `alert sev-${a.severity}`, 'data-id': a.id },
     el('div', { class: 'a-head' },
       el('span', { class: 'sev', text: a.severity }),
       el('b', { class: 'a-title', text: a.title }),
       el('a', { class: 'tag', href: mitreUrl(a.mitre), target: '_blank', rel: 'noopener noreferrer', title: `MITRE ATT&CK: ${a.tactic}`, text: a.mitre }),
-      el('span', { class: 'a-time', text: `${time(a.lastSeen)}${a.hits > 1 ? `  x${a.hits}` : ''}` })),
+      el('span', { class: 'a-time', text: `${when(a.lastSeen)}${a.hits > 1 ? `  x${a.hits}` : ''}` })),
     el('p', { class: 'a-detail', text: a.detail }),
     el('details', {}, el('summary', { text: 'Why this matters and what to do' }),
       el('p', { text: a.explain }), el('p', {}, el('b', { text: 'Response: ' }), a.respond)))));
@@ -153,24 +157,28 @@ function renderChart() {
 }
 
 function renderAttackers() {
-  const snap = state.snapshot;
+  const snap = state.case ? state.case.snapshot : state.snapshot;
   if (!snap) return;
-  const now = Date.now();
+  // A case is frozen at the end of its log, so a block counts as active if it outlived the log.
+  const ended = state.case ? state.case.case.meta.endedAt : null;
+  const now = state.case ? ended ?? -Infinity : Date.now();
   const rows = snap.attackers.slice(0, 12).map((a) => {
     const left = a.blockedUntil ? Math.max(0, Math.ceil((a.blockedUntil - now) / 1000)) : 0;
+    const blockedText = state.case ? 'blocked' : `blocked ${left}s`;
     return el('tr', { class: left ? 'is-blocked' : '' },
       el('td', { class: 'mono', text: a.ip }),
       el('td', { text: String(a.attempts) }),
       el('td', { text: String(a.failures) }),
       el('td', { text: a.ports ? `${a.users} + ${a.ports} ports` : String(a.users) }),
-      el('td', {}, left ? el('span', { class: 'status blk', text: `blocked ${left}s` }) : a.successes ? el('span', { class: 'status ok', text: 'logged in' }) : el('span', { class: 'status', text: 'watching' })));
+      el('td', {}, left ? el('span', { class: 'status blk', text: blockedText }) : a.successes ? el('span', { class: 'status ok', text: 'logged in' }) : el('span', { class: 'status', text: 'watching' })));
   });
-  $('#attackers tbody').replaceChildren(...(rows.length ? rows : [el('tr', {}, el('td', { colspan: '5', class: 'empty', text: 'No traffic yet.' }))]));
+  $('#attackers tbody').replaceChildren(...(rows.length ? rows : [el('tr', {}, el('td', { colspan: '5', class: 'empty', text: state.case ? 'No sources raised alerts in this case.' : 'No traffic yet.' }))]));
 }
 
 function renderAll() { renderCounters(); renderAlerts(); renderAttackers(); renderChart(); }
 
 function flash(a) {
+  if (state.case) return;
   if (SEVERITY_RANK[a.severity] < SEVERITY_RANK.high) return;
   document.body.classList.remove('flash');
   void document.body.offsetWidth;
@@ -217,8 +225,10 @@ function wire() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  const currentSnapshot = async () => (lab ? lab.snapshot() : (await fetch('/api/state')).json());
-  const sourceName = () => (lab ? 'Tripline browser demo' : `Tripline lab on ${location.host}`);
+  const labSnapshot = async () => (lab ? lab.snapshot() : (await fetch('/api/state')).json());
+  const currentSnapshot = async () => (state.case ? state.case.snapshot : labSnapshot());
+  const labName = () => (lab ? 'Tripline browser demo' : `Tripline lab on ${location.host}`);
+  const sourceName = () => (state.case ? state.case.case.meta.source || state.case.file : labName());
   $('#report').addEventListener('click', async () => {
     save(toMarkdown(await currentSnapshot(), { source: sourceName() }), 'text/markdown', `tripline-incident-${stamp()}.md`);
   });
@@ -226,13 +236,61 @@ function wire() {
   // In the live lab every attacker is on 127.0.0.x, so the file explains why those are skipped.
   $('#firewall').addEventListener('click', async () => {
     const format = $('#fw-format').value;
-    const snap = await currentSnapshot();
-    save(toFirewall(snap.blocked || [], format, { source: sourceName() }), 'text/plain', `tripline-block-${format}-${stamp()}.txt`);
+    // A case uses every block it recorded, like replay --firewall does. The lab uses the blocks active right now.
+    const blocks = state.case ? state.case.blocks : (await currentSnapshot()).blocked || [];
+    save(toFirewall(blocks, format, { source: sourceName() }), 'text/plain', `tripline-block-${format}-${stamp()}.txt`);
   });
+  // Case files. Saving uses the lab, even while a case is open, so a case is never saved over itself by accident.
+  $('#save-case').addEventListener('click', async () => {
+    const snap = await labSnapshot();
+    save(snapshotToCaseFile(snap, { source: labName(), savedAt: Date.now(), endedAt: Date.now() }), 'application/x-ndjson', `tripline-case-${stamp()}.jsonl`);
+    caseMsg(`Saved ${snap.alerts.length} alert(s) and ${(snap.blocked || []).length} active block(s).`);
+  });
+  $('#open-case').addEventListener('click', () => $('#case-file').click());
+  $('#case-file').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // so picking the same file again still fires
+    if (file) showCase(file.name, file.size > CASE_FILE_MAX ? null : await file.text());
+  });
+  $('#close-case').addEventListener('click', closeCase);
   $('#reset').addEventListener('click', async () => {
     $('#login-result').textContent = '';
     if (lab) lab.reset(); else await post('/api/reset');
   });
+}
+
+// ---------- case files ----------
+const CASE_FILE_MAX = 20 * 1024 * 1024;
+
+function caseMsg(text, error = false) {
+  const m = $('#case-msg');
+  m.textContent = text;
+  m.classList.toggle('err', error);
+}
+
+// Everything in a case file is untrusted: openCase() checks it, and it is shown with textContent like attacker text.
+function showCase(file, text) {
+  const opened = text === null ? { ok: false, error: `${file} is larger than 20 MB, which is too big for a case file.` } : openCase(text, file);
+  if (!opened.ok) { caseMsg(opened.error, true); return; }
+  state.case = { ...opened, file };
+  caseMsg(`Opened ${file}.`);
+  const heading = opened.heading;
+  $('#case-heading').textContent = heading.charAt(0).toUpperCase() + heading.slice(1);
+  $('#case-notes').textContent = opened.notes.join(' ');
+  $('#case-notes').hidden = !opened.notes.length;
+  $('#case-banner').hidden = false;
+  document.body.classList.add('case-open');
+  renderAll();
+  $('#case-banner').focus();
+}
+
+function closeCase() {
+  state.case = null;
+  $('#case-banner').hidden = true;
+  document.body.classList.remove('case-open');
+  caseMsg('');
+  renderAll();
+  $('#open-case').focus();
 }
 
 // ---------- start ----------
