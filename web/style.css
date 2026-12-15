@@ -86,14 +86,14 @@ h1, h2 { margin: 0; }
 .btn.small { padding: 7px 10px; font-size: 12px; }
 
 .scenarios { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.scenario { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--rule); padding: 10px 11px; cursor: pointer; }
+.scenario { min-height: 56px; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--rule); padding: 10px 11px; cursor: pointer; }
 .scenario b { font-size: 14px; }
 .scenario span { font: 500 10.5px/1 var(--mono); color: var(--ink-2); }
 .scenario:hover:not([disabled]) { background: var(--mark); color: var(--mark-ink); border-color: var(--mark); }
 .scenario:hover:not([disabled]) span { color: var(--mark-ink); }
 .scenario[disabled] { opacity: 0.45; cursor: not-allowed; }
 .switches { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
-.switch { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; cursor: pointer; }
+.switch { flex-basis: 100%; display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; cursor: pointer; }
 .switch input { width: 16px; height: 16px; accent-color: var(--ink); }
 #running { min-height: 1.4em; margin: 8px 0 0; font-family: var(--mono); }
 pre.cmd { margin: 8px 0; padding: 12px; background: var(--card); border: 1px solid var(--rule); font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; }
@@ -105,7 +105,8 @@ pre.cmd { margin: 8px 0; padding: 12px; background: var(--card); border: 1px sol
 .counters .n { display: block; font: 700 40px/1 var(--serif); letter-spacing: -0.02em; }
 .counters .k { font: 600 10.5px/1 var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-2); }
 
-.chart { display: grid; grid-template-columns: repeat(60, minmax(0, 1fr)); gap: 2px; height: 96px; align-items: end; border-bottom: 1px solid var(--ink); }
+/* Faint gridlines so the chart reads as a chart before the first attempt arrives. */
+.chart { display: grid; grid-template-columns: repeat(60, minmax(0, 1fr)); gap: 2px; height: 96px; align-items: end; border-bottom: 1px solid var(--ink); background: repeating-linear-gradient(to top, transparent 0 23px, var(--rule-soft) 23px 24px); }
 .col { display: flex; flex-direction: column-reverse; height: 100%; }
 .seg { display: block; height: var(--h, 0); min-height: 2px; }
 .seg.ok, .sw.ok { background: var(--ok); }
@@ -141,13 +142,14 @@ th { text-align: left; font: 600 10.5px/1 var(--mono); letter-spacing: 0.1em; te
 td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
 td.empty { color: var(--ink-2); }
 .table-wrap { overflow-x: auto; }
-.status { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); }
+.status { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); white-space: nowrap; }
 .status.blk { color: var(--critical); }
 .status.ok { color: var(--ok); }
 tr.is-blocked td.mono { text-decoration: line-through; text-decoration-color: var(--critical); }
 
 .feed { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; font: 12px/1.6 var(--mono); border-bottom: 1px solid var(--rule); }
-.feed li { padding: 2px 0; border-bottom: 1px solid var(--rule-soft); word-break: break-all; }
+/* Wrap between words, and only break a word that cannot fit on its own (a long address). */
+.feed li { padding: 3px 0; border-bottom: 1px solid var(--rule-soft); overflow-wrap: anywhere; }
 .feed .t { color: var(--ink-2); }
 .feed .ok { color: var(--ok); font-weight: 700; }
 .feed .blk { color: var(--critical); }
@@ -162,9 +164,24 @@ body.flash .masthead { animation: flash 900ms ease-out; }
 
 .foot { border-top: 1px solid var(--rule); padding: 24px 0 48px; }
 
+/* Sources and Live feed sit side by side only when the monitor column is wide enough for the
+   whole table; below that the Status column was cut off behind a scrollbar. */
+@media (max-width: 1240px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 960px) {
   .intro, .board, .split { grid-template-columns: minmax(0, 1fr); gap: 28px; }
   .intro { padding-top: 32px; }
+  /* One column: put the monitor straight after the login and attack buttons, so a phone user
+     sees the alerts without scrolling past the case files and setup notes first. */
+  .controls { display: contents; }
+  .controls > section, .monitor > section, .monitor > .split { margin-bottom: 0; }
+  .monitor { display: flex; flex-direction: column; gap: 28px; }
+  .target { order: 1; }
+  .attacks { order: 2; }
+  .monitor { order: 3; }
+  .cases { order: 4; }
+  .howto { order: 5; }
 }
 @media (max-width: 560px) {
   .wrap { padding: 0 16px; }
