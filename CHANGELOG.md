@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.16.0 (2026-12-17)
+
+### Added
+* New rule **Script uploaded to the web server (possible web shell)** (T1505.003, critical). It fires when an HTTP `PUT` that writes a server-side script (`.php`, `.phtml`, `.phar`, `.jsp`, `.jspx`, `.asp`, `.aspx`, `.ashx`, `.cfm`, `.cgi`, `.pl`, `.war` and similar) is answered 2xx. This is how the Tomcat PUT bug (CVE-2017-12617) and open WebDAV folders become a web shell. The address is blocked.
+* New rule **Attempt to upload a script with PUT** (T1190, high) for the same `PUT` when the server refuses it. One alert per address lists every script it tried, and the address is blocked.
+* New rule **Web shell used** (T1505.003, critical). A script answered 2xx where no code should be: inside an upload or image folder (`wp-content/uploads`, `uploads`, `images`, `img`, `tmp`, Drupal's `sites/default/files` and similar), with a well-known web shell name (`c99`, `r57`, `wso`, `b374k`, `cmd.jsp`, Spring4Shell's `tomcatwar.jsp`), or written by a `PUT` earlier in the log, from any address. The alert says how the shell got there ("written with PUT by 198.51.100.90 30s earlier") and lists up to eight commands sent in the query (`cmd=id`), so you can see what was run. The address is blocked.
+* The tricks used to slip a script past an upload filter are seen through: `shell.jsp/` and `shell.jsp%20` (Tomcat), `shell.asp;.jpg` (IIS), `shell.php%00.jpg`, `shell.php::$DATA`, backslashes, double slashes, upper case and an encoded dot. New pure helper `serverScript` in `src/engine.js`.
+* `samples/access.log` has three more attackers: a Tomcat style `PUT /shell.jsp/` that is then used to run `id`, a refused `PUT` to a WebDAV folder, and a shell used from `wp-content/uploads`. The noise is a picture in uploads, `receipt.php.jpg`, a REST `PUT` and a template contact form at `/assets/php/contact.php`.
+* 6 tests (112 in total), including false-positive guards for pictures in upload folders, a picture with `.php` in its name, REST and WebDAV `PUT`s of non-scripts, template contact forms, Magento's `/media/get.php`, normal scripts outside upload folders, a `cmd=` parameter on its own, failed probes for shells, blog posts about shells, and a refused `PUT` that must never mark a real page as a shell. A hostile shell name and command with backticks, pipes and HTML cannot break the incident report.
 ## 1.15.0 (2026-12-15)
 
 ### Added

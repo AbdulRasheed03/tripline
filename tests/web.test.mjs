@@ -69,7 +69,7 @@ test('a served secret is its own critical alert and is never overwritten by late
 
 test('the sample access.log: every attacker caught, no normal visitor flagged', () => {
   const events = parseLog(readFileSync(new URL('../samples/access.log', import.meta.url), 'utf8'));
-  assert.equal(events.length, 113);
+  assert.equal(events.length, 123);
   const det = createDetector();
   const alerts = rulesOf(det, events);
   const got = alerts.map((a) => `${a.rule} ${a.ip}`).sort();
@@ -84,6 +84,10 @@ test('the sample access.log: every attacker caught, no normal visitor flagged', 
     'web-scanner 203.0.113.50',
     'web-secret-exposed 192.0.2.77',
     'web-sensitive-probe 192.0.2.77',
+    'web-shell-access 198.51.100.90',
+    'web-shell-access 203.0.113.150',
+    'web-shell-upload 198.51.100.90',
+    'web-shell-upload-attempt 203.0.113.160',
   ]);
   assert.ok(!alerts.some((a) => /^192\.0\.2\.1\d$/.test(a.ip)), 'normal visitors 192.0.2.10-16 stay quiet');
 });

@@ -17,7 +17,7 @@
 //   { type: 'admin', ts, kind: 'task-changed', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4702)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.15.0';
+export const VERSION = '1.16.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -108,6 +108,21 @@ export const RULES = {
     title: 'Secret or admin file was served', severity: 'critical', mitre: 'T1552.001', tactic: 'Credential Access',
     explain: 'A file that should never be public (such as .env or .git/config) was returned with a success status. Anything inside it is now in the attacker\'s hands.',
     respond: 'Remove the file from the web root now, rotate every password, key and token it contained, and check the logs for other addresses that fetched it.',
+  },
+  'web-shell-upload': {
+    title: 'Script uploaded to the web server (possible web shell)', severity: 'critical', mitre: 'T1505.003', tactic: 'Persistence',
+    explain: 'The web server accepted an HTTP PUT that wrote a server-side script (such as .php, .jsp or .aspx). Browsers never do this. It is how the Tomcat PUT bug (CVE-2017-12617) and badly set up WebDAV folders are turned into a web shell: a page that runs any command the attacker sends.',
+    respond: 'Block the address and delete the file from the web root now. Check whether anyone requested it afterwards, turn off PUT (readonly=true on Tomcat, no WebDAV on public folders), and look for other new files written around the same time.',
+  },
+  'web-shell-upload-attempt': {
+    title: 'Attempt to upload a script with PUT', severity: 'high', mitre: 'T1190', tactic: 'Initial Access',
+    explain: 'Someone tried to write a server-side script to the web server with HTTP PUT, and the server refused it. Scanners and exploits for the Tomcat PUT bug (CVE-2017-12617) and open WebDAV folders do this to plant a web shell.',
+    respond: 'Block the address and confirm PUT is turned off for every public path. The server said no this time, so check that no other request from the address got a 2xx answer.',
+  },
+  'web-shell-access': {
+    title: 'Web shell used', severity: 'critical', mitre: 'T1505.003', tactic: 'Persistence',
+    explain: 'A server-side script that should not exist answered with a success status: a script inside an upload or image folder, a file with a well-known web shell name (c99, r57, wso, b374k, cmd.jsp, tomcatwar.jsp), or a script that was uploaded with PUT earlier. Upload folders hold pictures and documents, not code, so a script there that runs is almost always a web shell planted through an upload form.',
+    respond: 'Treat the web server as compromised. Take the file offline (keep a copy for evidence), block the address, and read every request to it: the query string often shows the commands that were run. Then find how it got there (upload form, plugin bug, PUT) and stop scripts from running in upload folders.',
   },
   'account-lockout': {
     title: 'Windows locked an account', severity: 'medium', mitre: 'T1110', tactic: 'Credential Access',
@@ -207,6 +222,29 @@ const LOGIN_PATH = /(^|\/)(wp-login\.php|xmlrpc\.php|login|log-in|logon|signin|s
 // is still a critical alert, it just does not block the address, so the admin is not locked out of their own server.
 const ADMIN_PAGE = /(^|\/)(server-status|phpinfo\.php|phpmyadmin\/?)$/i;
 const SENSITIVE_PATH = /(^|\/)(\.env(\.\w+)?|\.git\/(config|HEAD)|\.svn\/|\.aws\/credentials|\.ssh\/|id_rsa|wp-config\.php(\.bak|~|\.old)?|config\.php\.bak|database\.sql|dump\.sql|backup\.(zip|tar\.gz|sql)|\.htpasswd|server-status|phpinfo\.php|phpmyadmin\/?|actuator\/(env|heapdump)|web\.config)$/i;
+
+// Web shells. A server-side script is found by the extension of the last path segment, after removing the tricks
+// used to slip a script past an upload filter: "shell.asp;.jpg" (IIS), "shell.jsp/" and "shell.jsp%20" (Tomcat
+// CVE-2017-12617), "shell.php%00.jpg" (null byte) and "shell.php::$DATA" (NTFS stream).
+const SCRIPT_EXT = /\.(php[3-8]?|phtml|phar|pht|jspx?|jspf|aspx?|ashx|asmx|cfml?|cgi|pl|war)$/i;
+// Folders that hold uploads and pictures, never code. Generic names such as /assets/, /files/ and /media/ are left
+// out on purpose: website templates ship /assets/php/contact.php and Magento serves /media/get.php.
+const UPLOAD_DIR = /(^|\/)(uploads?|wp-content\/uploads|userfiles|user_uploads|attachments?|images?|img|pictures?|avatars?|tmp|temp|sites\/[^/]+\/files)\//i;
+const SHELL_NAME = /^(shell|cmd|cmdasp|c99|c100|r57|wso\d*|b374k|alfa|alfashell|webshell|tomcatwar|indoxploit)\.[a-z0-9]+$/i;
+const SHELL_PARAM = /[?&](cmd|exec|command|execute|pwd)=([^&#]{0,60})/i;
+
+// Returns { script, folder, name } for a request path that names a server-side script, or null.
+// `bare` is the URL-decoded path without its query string.
+export function serverScript(bare) {
+  let p = String(bare ?? '').slice(0, 2048).replace(/\\/g, '/');
+  p = p.split('\0')[0].split('::$')[0];
+  p = p.replace(/[\s./]+$/, '');
+  const slash = p.lastIndexOf('/');
+  const folder = p.slice(0, slash + 1);
+  const name = p.slice(slash + 1).split(';')[0].replace(/[\s.]+$/, '');
+  if (!name || !SCRIPT_EXT.test(name)) return null;
+  return { script: (folder + name).replace(/\/{2,}/g, '/'), folder, name };
+}
 
 function decodeSafe(s) {
   let out = String(s ?? '');
@@ -317,6 +355,7 @@ export function createDetector(options = {}) {
   const missesByIp = new Map();  // ip -> [{ ts, path }]  (404s)
   const loginPostsByIp = new Map(); // ip -> [{ ts, path, status }]  (POSTs to login pages)
   const weakTicketsByIp = new Map(); // ip -> [{ ts, service, user }]  (RC4 or DES service tickets)
+  const putScripts = new Map();  // lower-case script path -> { ts, ip }  (scripts a PUT wrote, so a later request to one is a web shell)
   const created = new Map();     // account -> { ts, host, actor }  (Windows 4720, so a group change can say the member is brand new)
   const tasks = new Map();       // host|task -> { ts, actor, task, command, reason }  (Windows 4698, so a 4699 can say how long the task lived)
   const blocked = new Map();     // ip -> { until, reason }
@@ -364,6 +403,9 @@ export function createDetector(options = {}) {
     'task-changed-command': cfg.persistence.windowMs,
     'task-changed': cfg.persistence.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
+    'web-shell-upload': cfg.persistence.windowMs,
+    'web-shell-upload-attempt': cfg.persistence.windowMs,
+    'web-shell-access': cfg.persistence.windowMs,
   }[rule] ?? cfg.cooldownMs);
 
   function raise(rule, key, now, fields) {
@@ -714,6 +756,47 @@ export function createDetector(options = {}) {
       probe.alert.paths = [...new Set([...(probe.alert.paths || []), bare])].slice(-12);
       probe.alert.detail = `${ip} probed ${probe.alert.paths.length} secret or admin file(s): ${probe.alert.paths.join(', ')}`;
       emit(probe);
+    }
+
+    // Web shells (T1505.003). A PUT that writes a script is an upload attack whatever the answer. A request that
+    // runs a script only counts when it answered 2xx and the script has no business existing: it sits in an
+    // upload or image folder, has a well-known web shell name, or was written by a PUT this log already showed.
+    const script = serverScript(bare);
+    if (script) {
+      const method = String(e.method || 'GET').toUpperCase();
+      const ok = status >= 200 && status < 300;
+      const key = script.script.toLowerCase();
+      if (method === 'PUT') {
+        if (ok) {
+          if (putScripts.size >= 500) putScripts.delete(putScripts.keys().next().value);
+          putScripts.set(key, { ts: now, ip });
+          emit(raise('web-shell-upload', `${ip}|${key}`, now, { ip, status, path: script.script, count: 1, detail: `${ip} wrote the script ${script.script} to the web server with PUT (answered ${status})`, evidence: shown }));
+          block(ip, now, 'web-shell-upload', out.actions);
+        } else {
+          const r = raise('web-shell-upload-attempt', ip, now, { ip, status, count: s.requests, evidence: shown });
+          r.alert.paths = [...new Set([...(r.alert.paths || []), script.script])].slice(-8);
+          r.alert.detail = `${ip} tried to write ${r.alert.paths.length} script(s) with PUT: ${r.alert.paths.join(', ')} (latest answered ${status})`;
+          emit(r);
+          block(ip, now, 'web-shell-upload-attempt', out.actions);
+        }
+      } else if (ok) {
+        const uploaded = putScripts.get(key);
+        const why = uploaded ? `it was written with PUT by ${uploaded.ip} ${fmtSpan(now - uploaded.ts)} earlier`
+          : UPLOAD_DIR.test(script.folder) ? `a script inside an upload or image folder (${script.folder}) ran`
+          : SHELL_NAME.test(script.name) ? `${script.name} is a well-known web shell name`
+          : null;
+        if (why) {
+          const r = raise('web-shell-access', `${ip}|${key}`, now, { ip, status, path: script.script, evidence: shown });
+          r.alert.count = r.alert.hits;
+          r.alert.why ??= why; // the first request says how the shell got there, measured from the upload
+          const cmd = SHELL_PARAM.exec(decoded);
+          if (cmd) r.alert.commands = [...new Set([...(r.alert.commands || []), `${cmd[1]}=${cmd[2]}`])].slice(-8);
+          const cmds = r.alert.commands || [];
+          r.alert.detail = `${script.script} answered ${status} to ${ip} (${r.alert.hits} request${r.alert.hits === 1 ? '' : 's'}): ${r.alert.why}${cmds.length ? `. Commands in the query: ${cmds.join(', ')}` : ''}`;
+          emit(r);
+          block(ip, now, 'web-shell-access', out.actions);
+        }
+      }
     }
 
     // Web login brute force. Counted on every status: WordPress answers a wrong password with 200,
