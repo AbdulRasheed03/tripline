@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Tripline command line.
 //   tripline serve   [--port 3000] [--no-block] [--watch /var/log/auth.log]   live lab + dashboard
+//   tripline serve   --save lab-case.jsonl                                     keep a case file as it goes, pick it up after a restart
 //   tripline attack  <scenario> [--port 3000] [--speed 2]                       attack your own lab
 //   tripline replay  <logfile> [--year 2026] [--json | --md]                    analyze a saved log (SSH, web or Windows)
 //   tripline replay  <logfile> --firewall nftables|ufw|fail2ban|iptables [--jail sshd]   print block commands (never runs them)
@@ -44,8 +45,15 @@ function printAlert(a) {
 async function serve() {
   const port = Number(opt('port', process.env.PORT || 3000));
   const host = opt('host', '127.0.0.1');
-  const lab = createLab({ port, host, detector: { autoBlock: !flag('no-block') } });
-  const info = await lab.start();
+  const save = opt('save');
+  if (flag('save') && !save) { console.error('--save needs a file name, for example --save lab-case.jsonl'); process.exit(1); }
+  if (save && opt('watch') && resolve(save) === resolve(opt('watch'))) { console.error('--save would overwrite the log you are watching. Pick another file name.'); process.exit(1); }
+  const lab = createLab({ port, host, saveTo: save, detector: { autoBlock: !flag('no-block') } });
+  let info;
+  try { info = await lab.start(); } catch (e) { console.error(paint.high(e.message)); process.exit(1); }
+  const r = info.restored;
+  const caseLine = !info.caseFile ? ''
+    : `\n  Case file   ${save}   ${r ? `(picked up ${r.alerts} alert(s), ${r.blocks} block(s) and ${r.locks} lock(s) still running${r.skipped ? `, skipped ${r.skipped} bad line(s)` : ''})` : '(new, saved as alerts come in)'}`;
   if (host !== '127.0.0.1' && host !== 'localhost') {
     console.log(paint.high(`\n  Warning: listening on ${host}. The portal has weak demo passwords on purpose. Only do this on an isolated lab network.\n`));
   }
@@ -55,7 +63,7 @@ async function serve() {
   Dashboard   ${info.url}
   Target      ${info.url}/portal   (accounts: admin, aina, farid, mei, raj, siti)
   Decoys      ${info.decoys.map((d) => `${d.service} ${d.port}`).join(', ') || 'none'}
-  Auto-block  ${flag('no-block') ? 'off (attacks can succeed)' : 'on'}
+  Auto-block  ${flag('no-block') ? 'off (attacks can succeed)' : 'on'}${caseLine}
 
   Attack it from another terminal:
     node cli/tripline.mjs attack brute            ${paint.dim('# or: scan, spray, distributed, injection, slow, tour')}

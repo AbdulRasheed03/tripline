@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.17.0 (2026-12-18)
+
+### Added
+* **The live lab can save as it goes.** `tripline serve --save lab-case.jsonl` keeps a case file up to date while the lab runs, in the same format as `replay --save`. Start the lab again with the same file and it picks up where it left off: the earlier alerts are back on the dashboard, the counters carry on, and blocks and account locks that were still running stay in force. This was on the Roadmap.
+* The file is written a quarter of a second after each new alert, block or lock, to a temporary file first and then renamed, so a crash never leaves half a case. A hard kill loses at most that quarter second.
+* New `restore()` on the detector in `src/engine.js`. Restored alerts are closed, so a returning attacker gets a new alert with the next number and ids never clash.
+* **Reset** on the dashboard clears the saved file too.
+
+### Security
+* A block or lock read back from the file lasts no longer than a normal block or lock from the moment of the restart, so an edited file cannot block an address or lock an account for ever. One that ran out while the lab was down does not come back.
+* `--save` refuses to start on an existing file that is not a case file, so it can never overwrite a log, and refuses the same file as `--watch`. It also writes the file before the lab starts listening, so a path that cannot be written fails at once instead of mid-attack.
+* The file holds findings only. A test sends passwords to the portal and checks that none of them reach the saved file.
+* 5 tests (117 in total), including false-positive guards for a block that ran out during the restart and for addresses other than the attacker.
+
 ## 1.16.0 (2026-12-17)
 
 ### Added
