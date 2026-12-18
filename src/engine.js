@@ -17,7 +17,7 @@
 //   { type: 'admin', ts, kind: 'task-changed', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4702)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.16.0';
+export const VERSION = '1.17.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -981,10 +981,49 @@ export function createDetector(options = {}) {
   }
   function unblock(ip) { return blocked.delete(ip); }
 
+  // Carry on from a saved case file, so the live lab can restart without forgetting (serve --save).
+  // The case must come from parseCaseFile, which has already checked every field.
+  // Earlier alerts come back closed: a new attack after the restart opens a new alert with the next id.
+  // Only blocks and locks still running at `now` come back, and none for longer than one normal block or lock,
+  // so an edited file cannot block an address or lock an account for ever.
+  function restore(c, now = lastTs) {
+    const done = { alerts: 0, blocks: 0, locks: 0, sources: 0 };
+    if (!c) return done;
+    for (const a of c.alerts || []) {
+      alerts.push({ ...a, updated: false, restored: true });
+      seq = Math.max(seq, Number(/^A(\d{1,9})$/.exec(a.id)?.[1]) || 0);
+      done.alerts++;
+    }
+    for (const [k, v] of Object.entries(c.meta?.stats || {})) {
+      if (Number.isSafeInteger(v) && v >= 0) stats[k] = (stats[k] || 0) + v;
+    }
+    if (stats.alerts < alerts.length) stats.alerts = alerts.length;
+    for (const b of c.blocks || []) {
+      if (!(b.until > now) || blocked.get(b.ip)?.until > now) continue;
+      blocked.set(b.ip, { until: Math.min(b.until, now + cfg.blockMs), reason: b.reason });
+      done.blocks++;
+    }
+    for (const l of c.locks || []) {
+      if (!(l.until > now) || locked.get(l.user)?.until > now) continue;
+      locked.set(l.user, { until: Math.min(l.until, now + cfg.lockMs), reason: l.reason });
+      done.locks++;
+    }
+    for (const s of c.attackers || []) {
+      if (ipStats.has(s.ip)) continue;
+      ipStats.set(s.ip, {
+        ip: s.ip, attempts: s.attempts, failures: s.failures, successes: s.successes, requests: s.requests, alerts: s.alerts,
+        users: new Set(), ports: new Set(), usersBefore: s.users, portsBefore: s.ports,
+        firstSeen: s.firstSeen ?? now, lastSeen: s.lastSeen ?? now,
+      });
+      done.sources++;
+    }
+    return done;
+  }
+
   function snapshot(now = lastTs) {
     const attackers = [...ipStats.values()]
       .map((s) => ({
-        ip: s.ip, attempts: s.attempts, failures: s.failures, successes: s.successes, users: s.users.size, ports: s.ports.size, requests: s.requests || 0,
+        ip: s.ip, attempts: s.attempts, failures: s.failures, successes: s.successes, users: s.users.size + (s.usersBefore || 0), ports: s.ports.size + (s.portsBefore || 0), requests: s.requests || 0,
         alerts: s.alerts, firstSeen: s.firstSeen, lastSeen: s.lastSeen, blockedUntil: isBlocked(s.ip, now)?.until || null,
       }))
       .sort((a, b) => b.alerts - a.alerts || b.attempts - a.attempts)
@@ -999,7 +1038,7 @@ export function createDetector(options = {}) {
     };
   }
 
-  return { ingest, isBlocked, isLocked, noteBlockedAttempt, unblock, snapshot, config: cfg, alerts };
+  return { ingest, isBlocked, isLocked, noteBlockedAttempt, unblock, snapshot, restore, config: cfg, alerts };
 }
 
 function mergeConfig(base, over) {

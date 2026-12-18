@@ -4,12 +4,13 @@
 
 import { createServer as createHttp } from 'node:http';
 import { createServer as createTcp } from 'node:net';
-import { readFile } from 'node:fs/promises';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDetector, detectInjection, VERSION } from '../src/engine.js';
 import { runScenario, SCENARIOS } from './attacks.mjs';
 import { ACCOUNTS } from '../src/labdata.js';
+import { parseCaseFile, toCaseFile } from '../src/casefile.js';
 
 export { ACCOUNTS };
 
@@ -40,6 +41,53 @@ export function createLab(opts = {}) {
   let http;
   let running = null; // the scenario currently running from the dashboard
 
+  // Case file the lab keeps up to date as it goes (serve --save), so a restart loses nothing.
+  // It holds what the dashboard shows: alerts, blocks, locks and sources. Never a password.
+  const saveTo = opts.saveTo ? resolve(opts.saveTo) : null;
+  let saveTimer = null;
+  let saving = Promise.resolve();
+  let restored = null;
+
+  function caseText() {
+    const now = Date.now();
+    const snap = detector.snapshot(now);
+    return toCaseFile(
+      { alerts: detector.alerts, blocks: snap.blocked, locks: snap.locked, attackers: snap.attackers },
+      { source: 'live lab', savedAt: now, events: snap.stats.events, endedAt: now, stats: snap.stats },
+    );
+  }
+
+  // Write to a temporary file and rename it, so a crash mid-write never leaves half a case.
+  // Writes run one after another, so an older state can never overwrite a newer one.
+  function saveNow() {
+    if (!saveTo) return saving;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const body = caseText();
+    saving = saving.then(async () => {
+      const tmp = `${saveTo}.tmp`;
+      await writeFile(tmp, body);
+      try { await rename(tmp, saveTo); } catch { await writeFile(saveTo, body); await unlink(tmp).catch(() => {}); }
+    }).catch((e) => log(`  could not save the case file: ${e.message}`));
+    return saving;
+  }
+  function saveSoon() {
+    if (saveTo && !saveTimer) saveTimer = setTimeout(saveNow, 250);
+  }
+
+  // An existing case file is picked up where it left off. Anything else is refused, so a log is never overwritten.
+  async function loadCase() {
+    let textIn;
+    try { textIn = await readFile(saveTo, 'utf8'); } catch (e) {
+      if (e.code === 'ENOENT') return;
+      throw e;
+    }
+    if (!textIn.trim()) return;
+    const c = parseCaseFile(textIn);
+    if (!c) throw new Error(`${saveTo} is not a Tripline case file, so it will not be overwritten. Pick another file name for --save.`);
+    restored = { ...detector.restore(c, Date.now()), skipped: c.skipped };
+  }
+
   function broadcast(kind, data) {
     const msg = `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of clients) res.write(msg);
@@ -58,6 +106,7 @@ export function createLab(opts = {}) {
       log(act.type === 'block' ? `  -> blocked ${act.ip} for ${Math.round((act.until - Date.now()) / 1000)}s` : `  -> locked account "${act.user}"`);
     }
     broadcast('stats', detector.snapshot(Date.now()).stats);
+    if (res.alerts.length || res.actions.length) saveSoon();
     return res;
   }
 
@@ -117,6 +166,7 @@ export function createLab(opts = {}) {
     const blocked = detector.isBlocked(ip, now);
     if (blocked) {
       detector.noteBlockedAttempt(ip, now);
+      saveSoon();
       broadcast('event', { type: 'auth', ts: now, ip, user, ok: false, blocked: true, source: 'portal' });
       const msg = `Access from ${ip} is blocked by Tripline (${blocked.reason}). Try again in ${Math.ceil((blocked.until - now) / 1000)}s.`;
       return wantsJson ? json(res, 403, { ok: false, blocked: true, message: msg }) : send(res, 403, portalPage(403, 'Blocked', msg, 'bad'));
@@ -164,6 +214,7 @@ export function createLab(opts = {}) {
       const autoBlock = detector.config.autoBlock;
       detector = createDetector({ ...(opts.detector || {}), autoBlock });
       broadcast('snapshot', detector.snapshot(Date.now()));
+      await saveNow(); // the case file follows the lab, so a reset lab does not come back with the old alerts
       return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && path === '/api/config') {
@@ -216,16 +267,24 @@ export function createLab(opts = {}) {
   }
 
   async function start() {
+    if (saveTo) {
+      await loadCase();
+      await writeFile(saveTo, caseText()); // fail now, not mid-attack, if the file cannot be written
+    }
     http = createHttp(onRequest);
     await new Promise((ok, fail) => { http.once('error', fail); http.listen(port, host, ok); });
     for (const d of decoys) await startDecoy(d);
-    return { url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${http.address().port}`, port: http.address().port, decoys: decoysUp };
+    return {
+      url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${http.address().port}`, port: http.address().port, decoys: decoysUp,
+      caseFile: saveTo, restored,
+    };
   }
 
   async function stop() {
     for (const c of clients) c.end();
     clients.clear();
     await Promise.all([http, ...decoyServers].filter(Boolean).map((s) => new Promise((r) => { s.close(() => r()); s.closeAllConnections?.(); })));
+    if (saveTo) await saveNow();
   }
 
   return { start, stop, handle, get detector() { return detector; } };
