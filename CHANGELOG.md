@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.18.0 (2026-12-21)
+
+### Added
+* **Attacker timeline on the dashboard.** A new section below the alerts tells one attacker's story in order. Pick an address from the list, or click it in the Sources table, and it shows every alert that address raised, oldest first, with the time since its first alert ("+0s", "+9s", "+1m 39s"). This was on the Roadmap.
+* Windows alerts raised after a break-in already carry the attacker's address, so the failed logins and the changes made on the computer afterwards (a PsExec service, a backdoor account, a new admin, a wiped log) land in the same timeline.
+* A line on top sums it up: how many alerts over how long, the worst severity, the stages in ATT&CK order (for example "Credential Access, then Initial Access, then Execution"), whether it logged in after guessing, and the computers it touched.
+* The incident report has a new **Attacker timelines** section with the same steps, for every address with more than one alert. Opening a saved case gives the same timelines as the original replay.
+* New pure helpers `attackerTimelines` and `timelineSummary` in `src/report.js`, shared by the report and the dashboard. The Pages demo already publishes that file, so the workflow did not change.
+* The timeline works with the keyboard: the picker is a labelled list, and the addresses in the Sources table are buttons.
+* 6 tests (123 in total), including a false-positive guard that alerts with no address (an admin's agent install, a new starter, a service made by an unknown account) are never pinned on an attacker, normal visitors never get a timeline, and a hostile account and computer name cannot fake a section or add a column to the report.
+
 ## 1.17.0 (2026-12-18)
 
 ### Added

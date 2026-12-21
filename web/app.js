@@ -3,7 +3,7 @@
 // Everything that came from an attacker (usernames, payloads) is inserted with textContent, never as HTML.
 
 import { SEVERITY_RANK } from './src/engine.js';
-import { toMarkdown, describeEvent } from './src/report.js';
+import { toMarkdown, describeEvent, attackerTimelines, timelineSummary } from './src/report.js';
 import { toFirewall } from './src/firewall.js';
 import { openCase, snapshotToCaseFile } from './src/casefile.js';
 
@@ -124,6 +124,7 @@ function renderAlerts() {
   const list = [...(state.case ? state.case.snapshot.alerts : state.alerts.values())].sort((a, b) => b.lastSeen - a.lastSeen);
   $('#alert-count').textContent = list.length ? `(${list.length})` : '';
   const ol = $('#alerts');
+  renderTimeline();
   if (!list.length) { ol.replaceChildren(el('li', { class: 'empty', text: state.case ? 'This case has no alerts.' : 'Quiet so far. Try a few wrong passwords.' })); return; }
   ol.replaceChildren(...list.map((a) => el('li', { class: `alert sev-${a.severity}`, 'data-id': a.id },
     el('div', { class: 'a-head' },
@@ -134,6 +135,46 @@ function renderAlerts() {
     el('p', { class: 'a-detail', text: a.detail }),
     el('details', {}, el('summary', { text: 'Why this matters and what to do' }),
       el('p', { text: a.explain }), el('p', {}, el('b', { text: 'Response: ' }), a.respond)))));
+}
+
+// Per-attacker timeline. The picker keeps the chosen address while new alerts arrive.
+// Addresses, accounts and computer names are attacker text, so they only ever go in with textContent.
+function renderTimeline() {
+  const snap = state.case ? state.case.snapshot : state.snapshot;
+  const alerts = state.case ? state.case.snapshot.alerts : [...state.alerts.values()];
+  const lines = attackerTimelines(alerts, { blocked: snap?.blocked || [] });
+  const pick = $('#tl-ip');
+  const keep = pick.value;
+  pick.replaceChildren(...lines.slice(0, 50).map((t) => el('option', { value: t.ip, text: `${t.ip} (${t.alerts} alert${t.alerts === 1 ? '' : 's'}, ${t.worst})` })));
+  pick.disabled = !lines.length;
+  const t = lines.find((x) => x.ip === keep) || lines[0];
+  if (t) pick.value = t.ip;
+  const ol = $('#timeline');
+  if (!t) {
+    $('#tl-summary').textContent = '';
+    ol.replaceChildren(el('li', { class: 'empty', text: state.case ? 'No alert in this case names an address.' : 'Each attacker\'s alerts show here in order, from the first probe to the last change.' }));
+    return;
+  }
+  $('#tl-summary').textContent = timelineSummary(t);
+  const steps = t.steps.map((s) => el('li', { class: `tl-step sev-${s.severity}` },
+    el('span', { class: 'tl-when' }, el('b', { text: `+${s.offset}` }), el('span', { class: 'a-time', text: when(s.ts) })),
+    el('div', { class: 'tl-what' },
+      el('div', { class: 'a-head' },
+        el('span', { class: 'sev', text: s.severity }),
+        el('b', { class: 'a-title', text: s.title }),
+        s.mitre ? el('a', { class: 'tag', href: mitreUrl(s.mitre), target: '_blank', rel: 'noopener noreferrer', title: `MITRE ATT&CK: ${s.tactic}`, text: s.mitre }) : null),
+      el('p', { class: 'a-detail', text: s.detail }))));
+  if (t.more) steps.push(el('li', { class: 'empty', text: `${t.more} more alert(s) not shown.` }));
+  ol.replaceChildren(...steps);
+}
+
+// Clicking an address in the Sources table opens its timeline.
+function showTimeline(ip) {
+  const pick = $('#tl-ip');
+  if (![...pick.options].some((o) => o.value === ip)) return;
+  pick.value = ip;
+  renderTimeline();
+  pick.focus();
 }
 
 function renderChart() {
@@ -166,7 +207,9 @@ function renderAttackers() {
     const left = a.blockedUntil ? Math.max(0, Math.ceil((a.blockedUntil - now) / 1000)) : 0;
     const blockedText = state.case ? 'blocked' : `blocked ${left}s`;
     return el('tr', { class: left ? 'is-blocked' : '' },
-      el('td', { class: 'mono', text: a.ip }),
+      el('td', { class: 'mono' }, a.alerts > 0
+        ? el('button', { class: 'linkish', type: 'button', title: 'Show this address in the attacker timeline', onclick: () => showTimeline(String(a.ip)), text: a.ip })
+        : a.ip),
       el('td', { text: String(a.attempts) }),
       el('td', { text: String(a.failures) }),
       el('td', { text: a.ports ? `${a.users} + ${a.ports} ports` : String(a.users) }),
@@ -253,6 +296,7 @@ function wire() {
     if (file) showCase(file.name, file.size > CASE_FILE_MAX ? null : await file.text());
   });
   $('#close-case').addEventListener('click', closeCase);
+  $('#tl-ip').addEventListener('change', renderTimeline);
   $('#reset').addEventListener('click', async () => {
     $('#login-result').textContent = '';
     if (lab) lab.reset(); else await post('/api/reset');

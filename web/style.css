@@ -208,3 +208,23 @@ body.flash .masthead { animation: flash 900ms ease-out; }
 .case-title b { font: 700 17px/1.3 var(--serif); word-break: break-word; }
 body.case-open .live-only { display: none; }
 body.case-open .split { grid-template-columns: minmax(0, 1fr); }
+
+/* Attacker timeline: one address's alerts in order, with the time since its first alert in the margin. */
+.tl-pick { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.tl-pick .select { min-height: 34px; max-width: 100%; }
+.tl-summary { margin: 0 0 10px; }
+.timeline { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--ink); }
+.timeline .empty { color: var(--ink-2); padding: 10px 0 10px 14px; }
+.tl-step { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 10px 0 10px 14px; border-bottom: 1px solid var(--rule-soft); position: relative; }
+.tl-step::before { content: ""; position: absolute; left: -4px; top: 16px; width: 7px; height: 7px; background: var(--paper); border: 1px solid var(--ink); }
+.tl-step.sev-critical::before { background: var(--critical); border-color: var(--critical); }
+.tl-step.sev-critical { background: none; margin-left: 0; padding-left: 14px; }
+.tl-when { display: flex; flex-direction: column; gap: 3px; font: 600 12px/1.2 var(--mono); }
+.tl-when .a-time { margin-left: 0; }
+.tl-what .a-detail { margin: 6px 0 0; overflow-wrap: anywhere; }
+.linkish { font: inherit; color: inherit; background: none; border: 0; border-bottom: 1px solid var(--rule); padding: 0; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.linkish:hover, .linkish:focus-visible { background: var(--mark); color: var(--mark-ink); }
+@media (max-width: 560px) {
+  .tl-step { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .tl-when { flex-direction: row; gap: 10px; }
+}
