@@ -15,6 +15,58 @@ const iso = (ts) => (ts ? new Date(ts).toISOString().replace('.000Z', 'Z') : '-'
 const source = (a) => a.ip || (a.host ? `host ${a.host}` : '');
 const mitreLink = (id) => (id ? `[${id}](https://attack.mitre.org/techniques/${id.replace('.', '/')}/)` : '-');
 
+// The kill chain order ATT&CK uses, so a summary reads "Credential Access, then Initial Access, then Persistence".
+const TACTIC_ORDER = ['Reconnaissance', 'Discovery', 'Credential Access', 'Initial Access', 'Execution', 'Persistence', 'Privilege Escalation', 'Defense Evasion', 'Lateral Movement', 'Collection', 'Exfiltration', 'Impact'];
+const TIMELINE_STEPS_MAX = 200;
+
+// One timeline per attacking address: its alerts in the order they started, with the time since its first alert.
+// Windows alerts that follow a break-in carry the attacker's address (engine.js links them), so the failed logins
+// and the changes made on the computer afterwards land in the same story. Alerts with no address (a service made by
+// an unknown account) belong to no attacker and are left out. Pure, so the report and the dashboard agree.
+// Sorted worst severity first, then by who started first. `blocked` is the snapshot's list of active blocks.
+export function attackerTimelines(alerts, { blocked = [] } = {}) {
+  const until = new Map(blocked.filter((b) => b && b.ip).map((b) => [String(b.ip), b.until]));
+  const groups = new Map();
+  for (const a of alerts || []) {
+    if (!a || !a.ip || !Number.isFinite(a.firstSeen)) continue;
+    const ip = String(a.ip);
+    if (!groups.has(ip)) groups.set(ip, []);
+    groups.get(ip).push(a);
+  }
+  const out = [];
+  for (const [ip, list] of groups) {
+    list.sort((x, y) => x.firstSeen - y.firstSeen || String(x.id).localeCompare(String(y.id)));
+    const first = list[0].firstSeen;
+    const last = Math.max(...list.map((a) => (Number.isFinite(a.lastSeen) ? a.lastSeen : a.firstSeen)));
+    const worst = list.reduce((w, a) => ((SEVERITY_RANK[a.severity] ?? -1) > (SEVERITY_RANK[w] ?? -1) ? a.severity : w), 'low');
+    const tactics = [...new Set(list.map((a) => a.tactic).filter(Boolean))]
+      .sort((x, y) => (TACTIC_ORDER.indexOf(x) + 1 || 99) - (TACTIC_ORDER.indexOf(y) + 1 || 99));
+    const hosts = [...new Set(list.map((a) => a.host).filter(Boolean))];
+    const steps = list.slice(0, TIMELINE_STEPS_MAX).map((a) => ({
+      id: a.id, ts: a.firstSeen, offset: fmtSpan(a.firstSeen - first), severity: a.severity, title: a.title,
+      mitre: a.mitre, tactic: a.tactic, user: a.user, host: a.host, detail: a.detail, hits: a.hits,
+    }));
+    out.push({
+      ip, first, last, span: fmtSpan(last - first), worst, tactics, hosts, steps,
+      alerts: list.length, more: list.length - steps.length,
+      brokeIn: list.some((a) => a.rule === 'compromise-suspected'),
+      blockedUntil: until.get(ip) ?? null,
+    });
+  }
+  return out.sort((x, y) => (SEVERITY_RANK[y.worst] ?? -1) - (SEVERITY_RANK[x.worst] ?? -1) || y.alerts - x.alerts || x.first - y.first);
+}
+
+// One plain sentence about a timeline, for the report and the dashboard.
+// Host names come from logs, so the Markdown report leaves them out here ({ hosts: false }) and adds them in code spans.
+export function timelineSummary(t, { hosts = true } = {}) {
+  const n = `${t.alerts} alert${t.alerts === 1 ? '' : 's'}`;
+  const over = t.alerts > 1 ? ` over ${t.span}` : '';
+  const path = t.tactics.length ? ` Stages: ${t.tactics.join(', then ')}.` : '';
+  const broke = t.brokeIn ? ' It logged in after guessing.' : '';
+  const on = hosts && t.hosts.length ? ` Computers touched: ${t.hosts.slice(0, 5).join(', ')}${t.hosts.length > 5 ? ', ...' : ''}.` : '';
+  return `${n}${over}, worst ${t.worst}.${path}${broke}${on}`;
+}
+
 export function toMarkdown(snapshot, meta = {}) {
   const alerts = [...(snapshot.alerts || [])].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.firstSeen - b.firstSeen);
   const counts = { critical: 0, high: 0, medium: 0, low: 0 };
@@ -74,6 +126,28 @@ export function toMarkdown(snapshot, meta = {}) {
       L.push(`* **Recommended response:** ${a.respond}`);
       L.push('');
     });
+  }
+
+  // Only addresses with two or more alerts tell a story. One alert is already in the table above.
+  const timelines = attackerTimelines(alerts, { blocked: snapshot.blocked }).filter((t) => t.alerts > 1);
+  if (timelines.length) {
+    L.push('## Attacker timelines');
+    L.push('');
+    L.push('Each address with more than one alert, in the order its alerts started. Windows changes made after a break-in are listed under the address that broke in.');
+    L.push('');
+    timelines.slice(0, 20).forEach((t) => {
+      L.push(`### ${code(t.ip, 45)}`);
+      L.push('');
+      const on = t.hosts.length ? ` Computers touched: ${t.hosts.slice(0, 5).map((h) => code(h, 60)).join(', ')}${t.hosts.length > 5 ? ', ...' : ''}.` : '';
+      L.push(`${timelineSummary(t, { hosts: false })}${on} First alert ${iso(t.first)}.`);
+      L.push('');
+      L.push('| After | Severity | Alert | Account | MITRE ATT&CK |');
+      L.push('|:--|:--|:--|:--|:--|');
+      t.steps.forEach((s) => L.push(`| +${s.offset} | ${s.severity} | ${safe(s.title)} | ${s.user ? code(s.user, 60) : '-'} | ${mitreLink(s.mitre)} |`));
+      if (t.more) L.push(`| | | ${t.more} more alert(s) not shown | | |`);
+      L.push('');
+    });
+    if (timelines.length > 20) { L.push(`${timelines.length - 20} more address(es) with several alerts are in the alerts table.`); L.push(''); }
   }
 
   const attackers = (snapshot.attackers || []).filter((a) => a.alerts > 0);

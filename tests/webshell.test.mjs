@@ -121,8 +121,8 @@ test('from real access log lines, and hostile shell names and commands cannot br
     const before = line.slice(0, line.indexOf('<script>'));
     assert.equal((before.match(/`/g) || []).length % 2, 1, `inside a code span: ${line}`);
   }
-  // The alert table keeps its six columns: an attacker pipe cannot add one.
-  for (const row of md.split('\n').filter((l) => l.startsWith('|') && l.includes('T1505.003'))) {
-    assert.equal(row.split(/(?<!\\)\|/).length, 8, row);
-  }
+  // The alert table keeps its six columns and the attacker timeline its five: an attacker pipe cannot add one.
+  const rows = md.split('\n').filter((l) => l.startsWith('|') && l.includes('T1505.003'));
+  assert.ok(rows.some((r) => /^\| \d+ \|/.test(r)) && rows.some((r) => r.startsWith('| +')), 'both tables have rows');
+  for (const row of rows) assert.equal(row.split(/(?<!\\)\|/).length, row.startsWith('| +') ? 7 : 8, row);
 });

@@ -107,6 +107,16 @@
           <ol id="alerts" class="alerts"><li class="empty">Quiet so far. Try a few wrong passwords.</li></ol>
         </section>
 
+        <section class="timeline-wrap" aria-labelledby="tl-heading">
+          <h2 class="label" id="tl-heading">Attacker timeline</h2>
+          <div class="tl-pick">
+            <label for="tl-ip" class="note">Address</label>
+            <select id="tl-ip" class="select"></select>
+          </div>
+          <p id="tl-summary" class="note tl-summary" aria-live="polite"></p>
+          <ol id="timeline" class="timeline"><li class="empty">Each attacker's alerts show here in order, from the first probe to the last change.</li></ol>
+        </section>
+
         <div class="split">
           <section>
             <h2 class="label">Sources</h2>
