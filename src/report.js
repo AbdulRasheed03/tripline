@@ -98,6 +98,7 @@ export function toMarkdown(snapshot, meta = {}) {
   if (s.tasksCreated) L.push(`| Scheduled tasks created | ${s.tasksCreated} |`);
   if (s.tasksChanged) L.push(`| Scheduled tasks changed | ${s.tasksChanged} |`);
   if (s.tasksDeleted) L.push(`| Scheduled tasks deleted | ${s.tasksDeleted} |`);
+  if (s.altLogons) L.push(`| Logons with alternate credentials | ${s.altLogons} |`);
   if (s.groupAdds) L.push(`| Members added to privileged groups | ${s.groupAdds} |`);
   L.push(`| Sources involved | ${new Set(alerts.map((a) => a.ip).filter(Boolean)).size} |`);
   L.push('');
@@ -202,6 +203,7 @@ export function describeEvent(e) {
       return { kind: 'admin', text: `Windows task ${e.task || '?'} ${verb} by ${by}${on}: ${cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd}` };
     }
     if (e.kind === 'task-deleted') return { kind: 'admin', text: `Windows task ${e.task || '?'} deleted by ${by}${on}` };
+    if (e.kind === 'alt-credentials') return { kind: 'admin', text: `Windows ${by} started something with alternate credentials${on}` };
     return { kind: 'admin', text: `Windows ${by} added ${e.member || '?'} to ${e.group || '?'}${on}` };
   }
   if (e.type === 'ticket') {

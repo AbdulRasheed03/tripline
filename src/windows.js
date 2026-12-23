@@ -27,6 +27,8 @@
 //   4698  A scheduled task was created                    -> { kind: 'task-created' }  (T1053.005)
 //   4699  A scheduled task was deleted                    -> { kind: 'task-deleted' }  (T1070.009 when it follows its 4698 within minutes)
 //   4702  A scheduled task was updated                    -> { kind: 'task-changed' }  (T1053.005 when it now runs a command or a new program)
+//   4624  with LogonType 9, logon process seclogo and package Negotiate (alternate credentials)
+//                                                         -> { kind: 'alt-credentials' }  (T1550.002 hint: mimikatz sekurlsa::pth, but also runas /netonly)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
 // 4698 carries the whole task definition as XML (TaskContent), and 4702 the new one (TaskContentNew). Only what it runs (<Exec><Command> and <Arguments>),
@@ -53,7 +55,7 @@ const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4699, 4702, 4720, 7045, ...GRO
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
   4625: { TargetUserName: 5, TargetDomainName: 6, SubStatus: 9, LogonType: 10, WorkstationName: 13, IpAddress: 19 },
-  4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, WorkstationName: 11, IpAddress: 18 },
+  4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, LogonProcessName: 9, AuthenticationPackageName: 10, WorkstationName: 11, IpAddress: 18 },
   4740: { TargetUserName: 0, TargetDomainName: 1 },
   4768: { TargetUserName: 0, TargetDomainName: 1, Status: 6, TicketEncryptionType: 7, PreAuthType: 8, IpAddress: 9 },
   4769: { TargetUserName: 0, ServiceName: 2, TicketEncryptionType: 5, IpAddress: 6, Status: 8 },
@@ -108,6 +110,11 @@ const NO_SUCH_USER = 0xc0000064;
 // Logon types that are the machine talking to itself: 0 system, 4 batch (scheduled task), 5 service.
 const NOISE_LOGON_TYPES = new Set([0, 4, 5]);
 const SERVICE_SIDS = new Set(['S-1-5-18', 'S-1-5-19', 'S-1-5-20']); // SYSTEM, LOCAL SERVICE, NETWORK SERVICE
+// Logon type 9 (NewCredentials) through the Secondary Logon service ("seclogo") with the Negotiate package. This is what
+// mimikatz sekurlsa::pth leaves behind when it starts a process with a stolen NTLM hash, and also what runas /netonly does.
+const ALT_LOGON_TYPE = 9;
+const ALT_LOGON_PROCESS = /^\s*seclogo\s*$/i;
+const ALT_LOGON_PACKAGE = /^\s*negotiate\s*$/i;
 const VIRTUAL_DOMAINS = /^(window manager|font driver host|nt authority|nt service)$/i;
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
@@ -161,6 +168,11 @@ export function fromWindowsFields(id, ts, f) {
   if (NOISE_LOGON_TYPES.has(logonType)) return null;
   if (!clean || clean.endsWith('$') || clean === 'anonymous logon') return null;
   if (SERVICE_SIDS.has(String(f.TargetUserSid ?? '').trim()) || VIRTUAL_DOMAINS.test(String(f.TargetDomainName ?? '').trim())) return null;
+  // Alternate credentials: type 9 through the Secondary Logon service. Not somebody logging on to this computer, so it is
+  // not a login. The account named is the one that asked for it (who ran the tool), never the account whose hash was used.
+  if (logonType === ALT_LOGON_TYPE && ALT_LOGON_PROCESS.test(String(f.LogonProcessName ?? '')) && ALT_LOGON_PACKAGE.test(String(f.AuthenticationPackageName ?? ''))) {
+    return { type: 'admin', ts, eventId: 4624, kind: 'alt-credentials', actor: clean.slice(0, 128), host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows' };
+  }
   return { type: 'auth', ts, ip, user: clean, ok: true, knownUser: true, logonType, source: 'windows' };
 }
 
