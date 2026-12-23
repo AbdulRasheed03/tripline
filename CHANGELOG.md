@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.19.0 (2026-12-23)
+
+### Added
+* New rule **Logon with alternate credentials (possible pass-the-hash)** (T1550.002, medium). It reads Windows event 4624 with logon type 9 (NewCredentials), logon process `seclogo` and package `Negotiate`. That is what mimikatz `sekurlsa::pth` leaves when it starts a process with a stolen password hash. It is also what an admin's `runas /netonly` writes, so on its own it is only a medium alert with no address. This was half of a Roadmap item.
+* New rule **Alternate credentials used after a break-in (pass-the-hash hint)** (T1550.002, high). When the account that did it was guessed within the last hour (**Successful login after many failures**), the alert says how long after the break-in it happened and carries the attacker's address, so it lands in the attacker timeline and the report's indicators next to the break-in.
+* The event names the account that asked, not the account whose hash was used. The advice in both alerts says to look for event 4648 on the same computer to see that.
+* Repeats for the same account on the same computer are one alert, counted every time. Another computer is its own alert. The incident report and case files count the logons.
+* A type 9 logon through `seclogo` is not a login to the computer, so it no longer counts as a successful login. Type 9 logons through any other process, and every other logon type, are read exactly as before.
+* Machine accounts, `SYSTEM`, service accounts, `ANONYMOUS LOGON` and the virtual accounts never raise it. Look-alike process names (`seclogo extra`) and other packages (`Kerberos`) do not count.
+* `samples/passthehash.xml`: a file server where 203.0.113.160 guesses the `jsmith` password over RDP, logs in, and two minutes later starts a process through `seclogo`. The noise is a DBA's `runas /netonly` (medium, no address), a backup tool's type 9 logon through another process, the computer's own `seclogo` logon and a user with one typo. CI replays it.
+* 6 tests (129 in total), including false-positive guards for a break-in on another account, a break-in more than an hour earlier, a logon before the break-in (never tied to it afterwards), repeats, a hostile account and computer name in the report and case file, and a tampered case file that tries to lower the severity.
+
+### Limitations
+* This is a hint. Pass-the-hash tools that work over the network (Impacket `psexec.py -hashes`) start no local process, so they leave no type 9. Catching those needs a baseline of which computers normally log on to which servers with NTLM, and stays on the Roadmap.
+
 ## 1.18.0 (2026-12-21)
 
 ### Added

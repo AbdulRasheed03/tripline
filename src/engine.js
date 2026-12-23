@@ -15,9 +15,10 @@
 //   { type: 'admin', ts, kind: 'task-created', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4698)
 //   { type: 'admin', ts, kind: 'task-deleted', actor, task, host? }                            (Windows 4699)
 //   { type: 'admin', ts, kind: 'task-changed', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4702)
+//   { type: 'admin', ts, kind: 'alt-credentials', actor, host? }                               (Windows 4624, logon type 9 through seclogo)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.18.0';
+export const VERSION = '1.19.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -188,6 +189,16 @@ export const RULES = {
     title: 'Scheduled task changed to run a different command', severity: 'medium', mitre: 'T1053.005', tactic: 'Persistence',
     explain: 'An existing scheduled task now runs a different command (event 4702), or was changed by an account that was just broken into. Pointing a trusted task at a new program lets an intruder come back as SYSTEM without making anything new. Updaters also change their own tasks when they move to a new folder.',
     respond: 'Compare the old and new command in the evidence. Check that the new one belongs to software someone meant to update, and that the account that made the change should be editing tasks on this computer.',
+  },
+  'alt-credentials': {
+    title: 'Logon with alternate credentials (possible pass-the-hash)', severity: 'medium', mitre: 'T1550.002', tactic: 'Lateral Movement',
+    explain: 'An account started something with other credentials (event 4624, logon type 9, through the seclogo service). Attackers do this with a stolen password hash, so they never need the password (pass-the-hash, for example mimikatz sekurlsa::pth). It is also what an admin does with runas /netonly, so on its own it proves nothing.',
+    respond: 'Ask the account\'s owner whether they ran runas /netonly or a similar tool. If not, look for event 4648 on the same computer at the same time: it names the account whose credentials were used. Then check where that account logged on next (4624 type 3 on other computers).',
+  },
+  'alt-credentials-after-breakin': {
+    title: 'Alternate credentials used after a break-in (pass-the-hash hint)', severity: 'high', mitre: 'T1550.002', tactic: 'Lateral Movement',
+    explain: 'An account that was just guessed (Tripline saw a successful login after many failures) started something with other credentials (event 4624, logon type 9, through the seclogo service). That is how an intruder moves on with a stolen password hash, for example mimikatz sekurlsa::pth. The same event is also what runas /netonly writes, but not minutes after a break-in.',
+    respond: 'Treat the computer as compromised. Look for event 4648 on the same computer: it names the account whose credentials were used. Reset that account and every account that logged on to this computer, and check where the stolen credentials were used next (4624 type 3 on other computers).',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -402,6 +413,8 @@ export function createDetector(options = {}) {
     'task-short-lived': cfg.persistence.windowMs,
     'task-changed-command': cfg.persistence.windowMs,
     'task-changed': cfg.persistence.windowMs,
+    'alt-credentials': cfg.persistence.windowMs,
+    'alt-credentials-after-breakin': cfg.persistence.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
     'web-shell-upload': cfg.persistence.windowMs,
     'web-shell-upload-attempt': cfg.persistence.windowMs,
@@ -626,6 +639,19 @@ export function createDetector(options = {}) {
       const cut = (s, n) => (s.length > n ? s.slice(0, n) + '...' : s);
       const was = before ? `, was: ${cut(before.command, 100) || (before.com ? '(COM handler)' : '(none)')}` : '';
       a.evidence = `event 4702${runAs ? `, runs as ${runAs}` : ''}${e.hidden ? ', hidden' : ''}, command: ${cut(command, 160) || (e.com ? '(COM handler)' : '(none)')}${was}`.slice(0, 400);
+      emit(r);
+      return;
+    }
+    if (e.kind === 'alt-credentials') {
+      // Type 9 names the account that asked, not the account whose credentials were used, so this is a hint. Medium on its
+      // own (an admin's runas /netonly looks the same). High when that account was just guessed: a stolen hash is the next step.
+      if (!actor) return;
+      stats.altLogons = (stats.altLogons || 0) + 1;
+      const link = recentCompromise([actor], now);
+      const r = raise(link ? 'alt-credentials-after-breakin' : 'alt-credentials', `${host}|${actor}`, now, { ...(link ? { ip: link.ip } : {}), user: actor, host, count: 1, detail: '', evidence: '' });
+      const a = r.alert;
+      a.detail = `${by} started something with alternate credentials${where}${linkTo(a, link)}`;
+      a.evidence = 'event 4624, logon type 9, logon process seclogo, package Negotiate';
       emit(r);
       return;
     }

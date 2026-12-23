@@ -63,3 +63,8 @@ jobs:
           set +e
           node cli/tripline.mjs replay samples/taskchange.xml --no-color
           test $? -eq 2
+      - name: Replay the sample log of alternate credentials used after a break-in
+        run: |
+          set +e
+          node cli/tripline.mjs replay samples/passthehash.xml --no-color
+          test $? -eq 2
