@@ -43,12 +43,13 @@ test('the sample passthehash.xml: seclogo after a break-in is high and points at
     ['brute-force', 'high', '203.0.113.160'],
     ['compromise-suspected', 'critical', '203.0.113.160'],
     ['alt-credentials-after-breakin', 'high', '203.0.113.160'],
+    ['explicit-creds-after-breakin', 'high', '203.0.113.160'],
   ]);
   const [admin, , , hit] = alerts;
   assert.deepEqual([hit.mitre, hit.tactic, hit.user, hit.host], ['T1550.002', 'Lateral Movement', 'jsmith', 'FS01.corp.example']);
-  assert.equal(hit.detail, '"jsmith" started something with alternate credentials on FS01.corp.example, 2m 00s after a suspected break-in on "jsmith" from 203.0.113.160');
-  assert.equal(hit.evidence, 'event 4624, logon type 9, logon process seclogo, package Negotiate');
-  assert.equal(admin.detail, '"dba-lee" started something with alternate credentials on FS01.corp.example');
+  assert.equal(hit.detail, '"jsmith" started something with the credentials of "administrator" on FS01.corp.example, 2m 00s after a suspected break-in on "jsmith" from 203.0.113.160');
+  assert.equal(hit.evidence, 'event 4624, logon type 9, logon process seclogo, package Negotiate, network account administrator');
+  assert.equal(admin.detail, '"dba-lee" started something with the credentials of "sql-admin" on FS01.corp.example');
   // Nothing to block for a local logon. The brute force already blocked the attacker.
   assert.deepEqual(actions.filter((a) => a.type === 'block').map((b) => b.ip), ['203.0.113.160']);
   for (const quiet of ['maria', 'aina', 'svc-backup', 'fs01$', 'system']) assert.ok(!alerts.some((a) => a.user === quiet), `${quiet} raises nothing`);

@@ -15,10 +15,11 @@
 //   { type: 'admin', ts, kind: 'task-created', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4698)
 //   { type: 'admin', ts, kind: 'task-deleted', actor, task, host? }                            (Windows 4699)
 //   { type: 'admin', ts, kind: 'task-changed', actor, task, command, runAs?, hidden?, com?, host? } (Windows 4702)
-//   { type: 'admin', ts, kind: 'alt-credentials', actor, host? }                               (Windows 4624, logon type 9 through seclogo)
+//   { type: 'admin', ts, kind: 'alt-credentials', actor, account?, host? }                     (Windows 4624, logon type 9 through seclogo)
+//   { type: 'admin', ts, kind: 'explicit-credentials', actor, account, server?, host? }        (Windows 4648)
 // Passwords are never part of an event. Callers only pass the *name* of an injection pattern if one was seen.
 
-export const VERSION = '1.19.0';
+export const VERSION = '1.20.0';
 
 export const DEFAULTS = {
   bruteForce: { failures: 8, windowMs: 60_000 },          // one IP, one account, fast
@@ -29,6 +30,7 @@ export const DEFAULTS = {
   scan: { ports: 4, windowMs: 60_000 },                    // one IP touching several decoy ports
   web: { notFound: 20, windowMs: 60_000 },                 // one IP collecting 404s: guessing paths
   webLogin: { posts: 10, windowMs: 60_000 },               // one IP posting to a login page again and again
+  explicitSpray: { accounts: 5, windowMs: 300_000 },   // one signed-in user, many other accounts (4648)
   kerberoast: { services: 3, windowMs: 600_000 },          // one IP asking for RC4 tickets to several service accounts
   asrep: { windowMs: 3_600_000 },                          // how long one AS-REP roasting alert keeps collecting accounts
   persistence: { windowMs: 3_600_000 },                    // a log clear, new account, new service, new task or group change this soon after a suspected compromise is tied to it
@@ -193,12 +195,22 @@ export const RULES = {
   'alt-credentials': {
     title: 'Logon with alternate credentials (possible pass-the-hash)', severity: 'medium', mitre: 'T1550.002', tactic: 'Lateral Movement',
     explain: 'An account started something with other credentials (event 4624, logon type 9, through the seclogo service). Attackers do this with a stolen password hash, so they never need the password (pass-the-hash, for example mimikatz sekurlsa::pth). It is also what an admin does with runas /netonly, so on its own it proves nothing.',
-    respond: 'Ask the account\'s owner whether they ran runas /netonly or a similar tool. If not, look for event 4648 on the same computer at the same time: it names the account whose credentials were used. Then check where that account logged on next (4624 type 3 on other computers).',
+    respond: 'Ask the account\'s owner whether they ran runas /netonly or a similar tool. If not, treat the account named as the network account as stolen. Event 4648 on the same computer shows which server it was used against. Then check where that account logged on next (4624 type 3 on other computers).',
   },
   'alt-credentials-after-breakin': {
     title: 'Alternate credentials used after a break-in (pass-the-hash hint)', severity: 'high', mitre: 'T1550.002', tactic: 'Lateral Movement',
     explain: 'An account that was just guessed (Tripline saw a successful login after many failures) started something with other credentials (event 4624, logon type 9, through the seclogo service). That is how an intruder moves on with a stolen password hash, for example mimikatz sekurlsa::pth. The same event is also what runas /netonly writes, but not minutes after a break-in.',
-    respond: 'Treat the computer as compromised. Look for event 4648 on the same computer: it names the account whose credentials were used. Reset that account and every account that logged on to this computer, and check where the stolen credentials were used next (4624 type 3 on other computers).',
+    respond: 'Treat the computer as compromised. The alert names the account whose credentials were used when Windows logged it, and event 4648 on the same computer shows where. Reset that account and every account that logged on to this computer, and check where the stolen credentials were used next (4624 type 3 on other computers).',
+  },
+  'explicit-creds-after-breakin': {
+    title: 'Another account\'s credentials used after a break-in', severity: 'high', mitre: 'T1078', tactic: 'Lateral Movement',
+    explain: 'An account that was just guessed (or whose credentials were just guessed) was part of a logon with explicit credentials (event 4648): one account typed or replayed the name and password of another. After a break-in this is how an intruder moves to a second account or another server.',
+    respond: 'Treat both accounts as compromised and reset them. Check the server named in the alert for a logon by that account (4624) and see what it did there.',
+  },
+  'explicit-creds-spray': {
+    title: 'One user tried many accounts\' credentials', severity: 'high', mitre: 'T1110.003', tactic: 'Credential Access',
+    explain: 'One signed-in account used the credentials of many different accounts within a few minutes (event 4648). A password spraying script run from inside the network looks like this. People rarely do it by hand.',
+    respond: 'Find out what was running on that computer under that account. Disable the account if nobody can explain it, and check which of the tried accounts then logged on successfully (4624).',
   },
   'honeypot-touch': {
     title: 'Connection to a decoy service', severity: 'low', mitre: 'T1046', tactic: 'Discovery',
@@ -367,6 +379,7 @@ export function createDetector(options = {}) {
   const loginPostsByIp = new Map(); // ip -> [{ ts, path, status }]  (POSTs to login pages)
   const weakTicketsByIp = new Map(); // ip -> [{ ts, service, user }]  (RC4 or DES service tickets)
   const putScripts = new Map();  // lower-case script path -> { ts, ip }  (scripts a PUT wrote, so a later request to one is a web shell)
+  const explicitByUser = new Map(); // host|actor -> [{ ts, account }]  (Windows 4648)
   const created = new Map();     // account -> { ts, host, actor }  (Windows 4720, so a group change can say the member is brand new)
   const tasks = new Map();       // host|task -> { ts, actor, task, command, reason }  (Windows 4698, so a 4699 can say how long the task lived)
   const blocked = new Map();     // ip -> { until, reason }
@@ -378,7 +391,7 @@ export function createDetector(options = {}) {
   let seq = 0;
   let lastTs = 0;
 
-  const longest = Math.max(cfg.bruteForce.windowMs, cfg.spray.windowMs, cfg.distributed.windowMs, cfg.slow.windowMs, cfg.compromise.windowMs, cfg.scan.windowMs, cfg.web.windowMs, cfg.webLogin.windowMs, cfg.kerberoast.windowMs);
+  const longest = Math.max(cfg.bruteForce.windowMs, cfg.spray.windowMs, cfg.distributed.windowMs, cfg.slow.windowMs, cfg.compromise.windowMs, cfg.scan.windowMs, cfg.web.windowMs, cfg.webLogin.windowMs, cfg.kerberoast.windowMs, cfg.explicitSpray.windowMs);
 
   function push(map, key, item, now) {
     let arr = map.get(key);
@@ -415,6 +428,8 @@ export function createDetector(options = {}) {
     'task-changed': cfg.persistence.windowMs,
     'alt-credentials': cfg.persistence.windowMs,
     'alt-credentials-after-breakin': cfg.persistence.windowMs,
+    'explicit-creds-after-breakin': cfg.persistence.windowMs,
+    'explicit-creds-spray': cfg.explicitSpray.windowMs,
     'audit-log-cleared': cfg.persistence.windowMs,
     'web-shell-upload': cfg.persistence.windowMs,
     'web-shell-upload-attempt': cfg.persistence.windowMs,
@@ -650,9 +665,38 @@ export function createDetector(options = {}) {
       const link = recentCompromise([actor], now);
       const r = raise(link ? 'alt-credentials-after-breakin' : 'alt-credentials', `${host}|${actor}`, now, { ...(link ? { ip: link.ip } : {}), user: actor, host, count: 1, detail: '', evidence: '' });
       const a = r.alert;
-      a.detail = `${by} started something with alternate credentials${where}${linkTo(a, link)}`;
-      a.evidence = 'event 4624, logon type 9, logon process seclogo, package Negotiate';
+      const account = String(e.account || '').slice(0, 128);
+      if (account) a.accounts = [...new Set([...(a.accounts || []), account])].slice(-20);
+      const whose = a.accounts?.length ? `the credentials of ${quoted(a.accounts)}` : 'alternate credentials';
+      const tail = `${where}${linkTo(a, link)}`;
+      a.detail = `${by} started something with ${whose}${tail}`.slice(0, 400);
+      a.evidence = `event 4624, logon type 9, logon process seclogo, package Negotiate${a.accounts?.length ? `, network account ${a.accounts.join(', ')}` : ''}`.slice(0, 400);
       emit(r);
+      return;
+    }
+    if (e.kind === 'explicit-credentials') {
+      // Routine on its own (runas, net use, scheduled jobs), so a single one is only counted. It matters after a
+      // break-in, or when one account goes through many others in a few minutes.
+      const account = String(e.account || '').slice(0, 128);
+      if (!actor || !account) return;
+      stats.explicitLogons = (stats.explicitLogons || 0) + 1;
+      const server = String(e.server || '').slice(0, 64);
+      const key = `${host}|${actor}`;
+      const recent = within(push(explicitByUser, key, { ts: now, account }, now), now, cfg.explicitSpray.windowMs);
+      const tried = [...new Set(recent.map((x) => x.account))];
+      const link = recentCompromise([actor, account], now);
+      const note = (rule, say) => {
+        const r = raise(rule, key, now, { ...(link ? { ip: link.ip } : {}), user: actor, host, count: 1, detail: '', evidence: '' });
+        const a = r.alert;
+        a.accounts = [...new Set([...(a.accounts || []), ...(rule === 'explicit-creds-spray' ? tried : [account])])].slice(-20);
+        if (server) a.servers = [...new Set([...(a.servers || []), server])].slice(-8);
+        a.count = a.accounts.length;
+        a.detail = `${say(a)}${where}${linkTo(a, link)}`.slice(0, 400);
+        a.evidence = `event 4648, accounts: ${a.accounts.join(', ')}${a.servers ? `, against: ${a.servers.join(', ')}` : ''}`.slice(0, 400);
+        emit(r);
+      };
+      if (link) note('explicit-creds-after-breakin', (a) => `${by} used the credentials of ${quoted(a.accounts)}`);
+      if (tried.length >= cfg.explicitSpray.accounts) note('explicit-creds-spray', (a) => `${by} used the credentials of ${a.count} different accounts`);
       return;
     }
     if (e.kind !== 'group-add') return;
@@ -1073,6 +1117,13 @@ function mergeConfig(base, over) {
     out[k] = v && typeof v === 'object' ? { ...v, ...(over[k] || {}) } : (k in over ? over[k] : v);
   }
   return out;
+}
+
+// '"a"', '"a" and "b"' or '"a", "b" and 3 more', so a long list never crowds out the rest of an alert line.
+function quoted(names) {
+  const q = names.slice(0, 2).map((n) => `"${n.slice(0, 40)}"`);
+  if (names.length > 2) return `${q.join(', ')} and ${names.length - 2} more`;
+  return q.join(' and ');
 }
 
 export function fmtSpan(ms) {

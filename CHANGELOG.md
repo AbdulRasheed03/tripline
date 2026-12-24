@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.20.0 (2026-12-24)
+
+### Added
+* **Alerts now say whose credentials were used.** A logon with alternate credentials (4624 type 9) carries a "Network Account Name" on Windows 10, Server 2016 and later. Tripline reads it, so the pass-the-hash alerts name the account, for example "jsmith started something with the credentials of administrator".
+* **Event 4648** (a logon was attempted using explicit credentials) is now read, from XML and JSON.
+* New rule **Another account's credentials used after a break-in** (T1078, high). It fires when the account that did it, or the account whose credentials were used, was guessed within the last hour. It names the accounts and servers and carries the attacker's address.
+* New rule **One user tried many accounts' credentials** (T1110.003, high). One signed-in account on one computer uses 5 or more other accounts within 5 minutes (`explicitSpray`).
+* A 4648 is routine, so on its own it is only counted. Computer accounts, services, the virtual accounts and people typing their own password again are dropped.
+* The incident report, case files and live feed include explicit credential use.
+* `samples/passthehash.xml` now names the network account and has 4648 events, including a DBA's and the one Windows writes for itself. The README export commands include 4648.
+* 6 tests (135 in total), including false-positive guards for an admin using a few other accounts, five uses spread over an hour or over several computers, unrelated people after a break-in, a break-in more than an hour earlier and Windows' own 4648 events.
+
+### Limitations
+* Using the guessed account's own password against another server is not flagged, because Windows writes 4648 for that in normal logons too.
+* A 4648 says the credentials were tried. Whether the other computer accepted them is in that computer's log.
+
 ## 1.19.0 (2026-12-23)
 
 ### Added
