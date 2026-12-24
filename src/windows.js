@@ -29,6 +29,7 @@
 //   4702  A scheduled task was updated                    -> { kind: 'task-changed' }  (T1053.005 when it now runs a command or a new program)
 //   4624  with LogonType 9, logon process seclogo and package Negotiate (alternate credentials)
 //                                                         -> { kind: 'alt-credentials' }  (T1550.002 hint: mimikatz sekurlsa::pth, but also runas /netonly)
+//   4648  A logon was attempted using explicit credentials -> { kind: 'explicit-credentials' }  (who typed whose password, and against which server)
 // Only privileged groups count (Administrators, Domain Admins, Backup Operators and so on). They are matched by SID,
 // which is the same in every language, with the English name as a fallback. Adding someone to "Finance" is not an alert.
 // 4698 carries the whole task definition as XML (TaskContent), and 4702 the new one (TaskContentNew). Only what it runs (<Exec><Command> and <Arguments>),
@@ -48,14 +49,15 @@
 //         Fields are positional (Properties[19].Value is the address in a 4625).
 // Pure functions, no I/O.
 
-export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698, 4699, 4702];
+export const WINDOWS_EVENT_IDS = [104, 1102, 4624, 4625, 4697, 4720, 4728, 4732, 4740, 4756, 4768, 4769, 4771, 4776, 7045, 4698, 4699, 4702, 4648];
 const GROUP_ADD_IDS = new Set([4728, 4732, 4756]);
 const ADMIN_IDS = new Set([104, 1102, 4697, 4698, 4699, 4702, 4720, 7045, ...GROUP_ADD_IDS]);
 
 // Positions of the fields we need inside Properties, per event ID (from the event schema).
 const POSITION = {
   4625: { TargetUserName: 5, TargetDomainName: 6, SubStatus: 9, LogonType: 10, WorkstationName: 13, IpAddress: 19 },
-  4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, LogonProcessName: 9, AuthenticationPackageName: 10, WorkstationName: 11, IpAddress: 18 },
+  4624: { TargetUserSid: 4, TargetUserName: 5, TargetDomainName: 6, LogonType: 8, LogonProcessName: 9, AuthenticationPackageName: 10, WorkstationName: 11, IpAddress: 18, TargetOutboundUserName: 22 },
+  4648: { SubjectUserSid: 0, SubjectUserName: 1, SubjectDomainName: 2, TargetUserName: 5, TargetDomainName: 6, TargetServerName: 8 },
   4740: { TargetUserName: 0, TargetDomainName: 1 },
   4768: { TargetUserName: 0, TargetDomainName: 1, Status: 6, TicketEncryptionType: 7, PreAuthType: 8, IpAddress: 9 },
   4769: { TargetUserName: 0, ServiceName: 2, TicketEncryptionType: 5, IpAddress: 6, Status: 8 },
@@ -151,6 +153,7 @@ export function fromWindowsFields(id, ts, f) {
   const clean = user === '-' ? '' : user;
 
   if (ADMIN_IDS.has(id)) return fromAdminChange(id, ts, f);
+  if (id === 4648) return fromExplicitCredentials(ts, f);
 
   if (id === 4740) {
     if (!clean) return null;
@@ -171,9 +174,36 @@ export function fromWindowsFields(id, ts, f) {
   // Alternate credentials: type 9 through the Secondary Logon service. Not somebody logging on to this computer, so it is
   // not a login. The account named is the one that asked for it (who ran the tool), never the account whose hash was used.
   if (logonType === ALT_LOGON_TYPE && ALT_LOGON_PROCESS.test(String(f.LogonProcessName ?? '')) && ALT_LOGON_PACKAGE.test(String(f.AuthenticationPackageName ?? ''))) {
-    return { type: 'admin', ts, eventId: 4624, kind: 'alt-credentials', actor: clean.slice(0, 128), host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows' };
+    // "Network Account Name" (4624 version 2): whose credentials will be used on the network. Older Windows leaves it out.
+    const account = accountName(f.TargetOutboundUserName);
+    return { type: 'admin', ts, eventId: 4624, kind: 'alt-credentials', actor: clean.slice(0, 128), ...(account ? { account } : {}), host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows' };
   }
   return { type: 'auth', ts, ip, user: clean, ok: true, knownUser: true, logonType, source: 'windows' };
+}
+
+// Lower case, without the realm of a UPN (jsmith@corp.example), and "" for the "-" Windows writes when there is none.
+function accountName(v) {
+  const s = String(v ?? '').trim().toLowerCase().split('@')[0].slice(0, 128);
+  return s === '-' ? '' : s;
+}
+
+// 4648 is routine: Windows writes it for itself at every interactive logon and scheduled task. Only a person (or a
+// program running as one) using a different person's account is kept.
+function fromExplicitCredentials(ts, f) {
+  const actor = accountName(f.SubjectUserName);
+  const account = accountName(f.TargetUserName);
+  const actorDomain = String(f.SubjectDomainName ?? '').trim();
+  const domain = String(f.TargetDomainName ?? '').trim();
+  const builtIn = (name, dom) => !name || name.endsWith('$') || name === 'system' || name === 'local service' || name === 'network service' || name === 'anonymous logon' || VIRTUAL_DOMAINS.test(dom);
+  if (builtIn(actor, actorDomain) || builtIn(account, domain) || SERVICE_SIDS.has(String(f.SubjectUserSid ?? '').trim())) return null;
+  // Typing your own password again is not news. The same name in another domain is another account.
+  if (actor === account && (!domain || !actorDomain || domain.toLowerCase() === actorDomain.toLowerCase())) return null;
+  const server = String(f.TargetServerName ?? '').trim().slice(0, 64);
+  return {
+    type: 'admin', ts, eventId: 4648, kind: 'explicit-credentials', actor, account,
+    server: server === '-' || /^localhost$/i.test(server) ? '' : server,
+    host: String(f.Computer ?? '').trim().slice(0, 64), source: 'windows',
+  };
 }
 
 // Who did it (the Subject) and on which computer. There is no address: the computer writes these about itself.
